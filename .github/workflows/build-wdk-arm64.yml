@@ -36,18 +36,24 @@ jobs:
         shell: cmd
         run: |
           call "%VS_PATH%\VC\Auxiliary\Build\vcvarsamd64_arm64.bat"
+          if errorlevel 1 exit /b 1
           mkdir out\arm64\nvt_touch
-          cl /nologo /c /kernel /Zp8 /W4 /O2 /D_ARM64_ /DARM64 /D_WIN64 ^
+          cl /nologo /c /kernel /Zp8 /W4 /O2 /GS /guard:cf /D_ARM64_ /DARM64 /D_WIN64 ^
             /I"%WDK_ROOT%\Include\%WDK_VER%\km" ^
             /I"%WDK_ROOT%\Include\%WDK_VER%\shared" ^
             /I"%WDK_ROOT%\Include\wdf\kmdf\1.31" ^
             /Foout\arm64\nvt_touch\nvt_touch.obj src\nvt_touch\nvt_touch.c
-          link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB /MACHINE:ARM64 ^
+          if errorlevel 1 exit /b 1
+          link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB /MACHINE:ARM64 /guard:cf ^
+            /INTEGRITYCHECK ^
             /LIBPATH:"%WDK_ROOT%\Lib\%WDK_VER%\km\arm64" ^
             /LIBPATH:"%WDK_ROOT%\Lib\wdf\kmdf\arm64\1.31" ^
             /OUT:out\arm64\nvt_touch\nvt_touch.sys ^
-            out\arm64\nvt_touch\nvt_touch.obj ntoskrnl.lib hal.lib wmilib.lib wdfdriverentry.lib wdfldr.lib
+            out\arm64\nvt_touch\nvt_touch.obj ^
+            ntoskrnl.lib hal.lib wmilib.lib BufferOverflowFastFailK.lib wdfdriverentry.lib wdfldr.lib
+          if errorlevel 1 exit /b 1
           copy /Y src\nvt_touch\nvt_touch.inf out\arm64\nvt_touch\
+          dir out\arm64\nvt_touch\
 
       - name: Upload ARM64 driver artifact
         uses: actions/upload-artifact@v4
