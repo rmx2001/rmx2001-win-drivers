@@ -32,21 +32,33 @@ jobs:
         run: |
           call "%VS_PATH%\VC\Auxiliary\Build\vcvarsamd64_arm64.bat"
           if errorlevel 1 exit /b 1
-          mkdir out\arm64\nvt_touch
+          if not exist out\arm64\nvt_touch mkdir out\arm64\nvt_touch
           cl /nologo /c /kernel /Zp8 /W4 /O2 /GS /guard:cf /D_ARM64_ /DARM64 /D_WIN64 ^
             /I"%WDK_ROOT%\Include\%WDK_VER%\km" ^
             /I"%WDK_ROOT%\Include\%WDK_VER%\shared" ^
             /I"%WDK_ROOT%\Include\wdf\kmdf\1.31" ^
             /Foout\arm64\nvt_touch\nvt_touch.obj src\nvt_touch\nvt_touch.c
           if errorlevel 1 exit /b 1
+          set "KM_LIBS=%WDK_ROOT%\Lib\%WDK_VER%\km\arm64"
+          set "KDF_LIBS=%WDK_ROOT%\Lib\wdf\kmdf\arm64\1.31"
+          set "EXTRA_LIBS="
+          if exist "%KM_LIBS%\BufferOverflowK.lib" set "EXTRA_LIBS=%EXTRA_LIBS% BufferOverflowK.lib"
+          if exist "%KM_LIBS%\libcntpr.lib" set "EXTRA_LIBS=%EXTRA_LIBS% libcntpr.lib"
+          if exist "%KM_LIBS%\arm64rt.lib" set "EXTRA_LIBS=%EXTRA_LIBS% arm64rt.lib"
           link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB /MACHINE:ARM64 /guard:cf ^
             /INTEGRITYCHECK ^
-            /LIBPATH:"%WDK_ROOT%\Lib\%WDK_VER%\km\arm64" ^
-            /LIBPATH:"%WDK_ROOT%\Lib\wdf\kmdf\arm64\1.31" ^
+            /LIBPATH:"%KM_LIBS%" ^
+            /LIBPATH:"%KDF_LIBS%" ^
             /OUT:out\arm64\nvt_touch\nvt_touch.sys ^
             out\arm64\nvt_touch\nvt_touch.obj ^
-            ntoskrnl.lib hal.lib wmilib.lib BufferOverflowFastFailK.lib wdfdriverentry.lib wdfldr.lib vhfkm.lib
-          if errorlevel 1 exit /b 1
+            ntoskrnl.lib hal.lib wmilib.lib BufferOverflowFastFailK.lib wdfdriverentry.lib wdfldr.lib vhfkm.lib %EXTRA_LIBS%
+          if errorlevel 1 (
+            echo === Searching WDK km\arm64 libs for missing symbols ===
+            for %%L in ("%KM_LIBS%\*.lib") do (
+              link /dump /linkermember:1 "%%L" 2>nul | findstr /C:"__security_push_cookie" /C:"_InterlockedCompareExchange" >nul && echo FOUND IN: %%L
+            )
+            exit /b 1
+          )
           copy /Y src\nvt_touch\nvt_touch.inf out\arm64\nvt_touch\
 
       - name: Validate INF, generate catalog (.cat) & test-sign
