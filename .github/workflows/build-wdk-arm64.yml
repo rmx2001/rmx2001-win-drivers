@@ -17,22 +17,17 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           echo "VS_PATH=$vs" >> $env:GITHUB_ENV
           $wdkRoot = "C:\Program Files (x86)\Windows Kits\10"
-          Get-ChildItem "$wdkRoot\Include" -ErrorAction SilentlyContinue | Select-Object Name
           echo "WDK_ROOT=$wdkRoot" >> $env:GITHUB_ENV
-
-      - name: Install Windows Driver Kit (ARM64) if missing
-        shell: pwsh
-        run: |
-          $km = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\km\ntddk.h" -ErrorAction SilentlyContinue
+          $km = Get-ChildItem "$wdkRoot\Include\*\km\ntddk.h" -ErrorAction SilentlyContinue
           if (-not $km) {
             Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2286137" -OutFile wdksetup.exe
             Start-Process -Wait -FilePath .\wdksetup.exe -ArgumentList "/features + /quiet /norestart"
           }
-          $ver = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory | Where-Object { Test-Path "$($_.FullName)\km\ntddk.h" } | Sort-Object Name -Descending | Select-Object -First 1).Name
+          $ver = (Get-ChildItem "$wdkRoot\Include" -Directory | Where-Object { Test-Path "$($_.FullName)\km\ntddk.h" } | Sort-Object Name -Descending | Select-Object -First 1).Name
           echo "WDK_VER=$ver" >> $env:GITHUB_ENV
           Write-Host "Using WDK $ver"
 
-      - name: Compile nvt_touch.sys (ARM64 KMDF)
+      - name: Compile nvt_touch.sys (ARM64 KMDF + VHF)
         shell: cmd
         run: |
           call "%VS_PATH%\VC\Auxiliary\Build\vcvarsamd64_arm64.bat"
@@ -50,10 +45,44 @@ jobs:
             /LIBPATH:"%WDK_ROOT%\Lib\wdf\kmdf\arm64\1.31" ^
             /OUT:out\arm64\nvt_touch\nvt_touch.sys ^
             out\arm64\nvt_touch\nvt_touch.obj ^
-            ntoskrnl.lib hal.lib wmilib.lib BufferOverflowFastFailK.lib wdfdriverentry.lib wdfldr.lib
+            ntoskrnl.lib hal.lib wmilib.lib BufferOverflowFastFailK.lib wdfdriverentry.lib wdfldr.lib vhfkm.lib
           if errorlevel 1 exit /b 1
           copy /Y src\nvt_touch\nvt_touch.inf out\arm64\nvt_touch\
-          dir out\arm64\nvt_touch\
+
+      - name: Validate INF, generate catalog (.cat) & test-sign
+        shell: pwsh
+        run: |
+          $drv = Resolve-Path "out\arm64\nvt_touch"
+          $wdk = $env:WDK_ROOT
+          $ver = $env:WDK_VER
+          $inf2cat = Get-ChildItem "$wdk\bin" -Recurse -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          $signtool = Get-ChildItem "$wdk\bin\$ver\x64\signtool.exe","$wdk\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $inf2cat) { throw "Inf2Cat.exe not found in $wdk" }
+          if (-not $signtool) { throw "signtool.exe not found in $wdk" }
+          Write-Host "Inf2Cat: $inf2cat"
+          Write-Host "SignTool: $signtool"
+
+          $osList = "10_VB_ARM64,10_NI_ARM64,10_GE_ARM64"
+          & $inf2cat /driver:"$drv" /os:$osList /verbose
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Retrying Inf2Cat with /os:10_VB_ARM64..."
+            & $inf2cat /driver:"$drv" /os:10_VB_ARM64 /verbose
+            if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed ($LASTEXITCODE)" }
+          }
+
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=RMX2001 Test Driver Signing" -KeyExportPolicy Exportable -CertStoreLocation "Cert:\CurrentUser\My" -NotAfter (Get-Date).AddYears(5)
+          $pfxPath = Join-Path $env:RUNNER_TEMP "rmx2001-test.pfx"
+          $cerPath = Join-Path $drv "rmx2001-test.cer"
+          $pw = ConvertTo-SecureString -String "rmx2001test" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pw | Out-Null
+          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+
+          & $signtool sign /v /fd SHA256 /f "$pfxPath" /p "rmx2001test" (Join-Path $drv "nvt_touch.sys")
+          if ($LASTEXITCODE -ne 0) { throw "Signing nvt_touch.sys failed" }
+          & $signtool sign /v /fd SHA256 /f "$pfxPath" /p "rmx2001test" (Join-Path $drv "nvt_touch.cat")
+          if ($LASTEXITCODE -ne 0) { throw "Signing nvt_touch.cat failed" }
+
+          Get-ChildItem "$drv" | Select-Object Name, Length | Format-Table -AutoSize
 
       - name: Upload ARM64 driver artifact
         uses: actions/upload-artifact@v4

@@ -1,5 +1,5 @@
 ;
-; RMX2001 (MT6785T) NT36672C SPI3 Touch KMDF Driver INF
+; RMX2001 (MT6785T) NT36672C SPI3 Multi-Touch KMDF + VHF Driver INF
 ;
 [Version]
 Signature   = "$WINDOWS NT$"
@@ -7,7 +7,7 @@ Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ManufacturerName%
 CatalogFile = nvt_touch.cat
-DriverVer   = 12/31/2026,1.0.0.0
+DriverVer   = 12/31/2026,1.1.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -44,5 +44,5 @@ ServiceBinary  = %13%\nvt_touch.sys
 [Strings]
 ManufacturerName    = "RMX2001 Community"
 DiskName            = "RMX2001 Windows ARM64 Driver Disk"
-NvtTouch.DeviceDesc = "Novatek NT36672C SPI3 Touch (RMX2001)"
+NvtTouch.DeviceDesc = "Novatek NT36672C SPI3 Touch Screen (RMX2001)"
 NvtTouch.SVCDESC    = "RMX2001 NT36672C Touch Service"

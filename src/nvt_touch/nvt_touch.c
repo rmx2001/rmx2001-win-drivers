@@ -1,33 +1,647 @@
 /*
- * RMX2001 (MT6785T) NT36672C SPI3 Touch Driver (KMDF / HID skeleton).
+ * RMX2001 (MT6785T) Novatek NT36672C SPI3 Multi-Touch HID Driver (KMDF + VHF).
  *
- * Verified hardware parameters from RMX2001 XNU bring-up (redwood_nvt.c):
- *   - SPI3 base: 0x11013000 (size 0x1000)
- *   - Panel:     1080 x 2400 (EVENT_BUF 1080 x 2408)
- *   - Bus:       SPI mode 0, active-low chip select
+ * Ported directly from verified RMX2001 hardware bring-up (redwood_nvt.c & NvtTouchDxe.c):
+ *   - SPI3 base:     0x11013000 (0x1000)
+ *   - GPIO base:     0x10005000 (0x1000)
+ *   - TOPCKGEN base: 0x10000000 (0x1000)
+ *   - INFRACFG base: 0x10001000 (0x1000)
+ *   - IOCFG_RT base: 0x11EA0000 (0x1000)
+ *   - IOCFG_LT base: 0x11F20000 (0x1000)
+ *   - Panel:         1080 x 2400, 10-point parallel HID Touch Screen (VHF)
+ *   - Never resets GPIO2 (incell LCD shares reset domain).
+ *   - Uses EVENT_BUF (0x22D00) nopage reads after initial latch & flush.
  */
 #include <ntddk.h>
 #include <wdf.h>
+#include <hidport.h>
+#include <vhf.h>
 
-#define MT6785_SPI3_BASE       0x11013000UL
-#define MT6785_SPI3_SIZE       0x1000UL
-#define NVT_PANEL_WIDTH        1080
-#define NVT_PANEL_HEIGHT       2400
+#define MT6785_SPI3_PHYS       0x11013000ULL
+#define MT6785_GPIO_PHYS       0x10005000ULL
+#define MT6785_TOP_PHYS        0x10000000ULL
+#define MT6785_INFRA_PHYS      0x10001000ULL
+#define MT6785_IOCFG_RT_PHYS   0x11EA0000ULL
+#define MT6785_IOCFG_LT_PHYS   0x11F20000ULL
+#define MT6785_MMIO_SIZE       0x1000UL
+
+#define SPI_CMD                0x18UL
+#define SPI_STATUS             0x1CUL
+#define SPI_STATUS1            0x20UL
+#define SPI_CMD_BASE           ((1UL << 12) | (1UL << 13))
+
+#define PIN_IRQ                1UL
+#define PIN_MO                 150UL
+#define PIN_CS                 153UL
+#define PIN_CLK                165UL
+#define PIN_MI                 166UL
+
+#define NVT_EVENT_BUF          0x22D00UL
+#define NVT_REPORT_LEN         65UL
+#define NVT_MAX_FINGERS        10UL
+#define NVT_PANEL_WIDTH        1080UL
+#define NVT_PANEL_HEIGHT       2400UL
+
+#define NVT_REPORT_ID_TOUCH    0x01
+#define NVT_REPORT_ID_MAXCNT   0x02
+
+#define NVT_VENDOR_ID          0x0603
+#define NVT_PRODUCT_ID         0xF001
+#define NVT_VERSION_NUMBER     0x0001
+
+/*
+ * Standard Windows 10/11 HID Parallel Multi-Touch Screen descriptor:
+ *   Input Report ID 1 (52 bytes):
+ *     10x contacts: Tip Switch (1b) + In Range (1b) + Contact ID (6b) + X (u16) + Y (u16)
+ *     Contact Count (u8)
+ *   Feature Report ID 2 (2 bytes):
+ *     Contact Count Maximum (u8 = 10)
+ */
+#define NVT_CONTACT_DESC \
+    0x05, 0x0D,       /* Usage Page (Digitizer) */ \
+    0x09, 0x22,       /* Usage (Finger) */ \
+    0xA1, 0x02,       /* Collection (Logical) */ \
+    0x09, 0x42,       /*   Usage (Tip Switch) */ \
+    0x09, 0x32,       /*   Usage (In Range) */ \
+    0x15, 0x00,       /*   Logical Minimum (0) */ \
+    0x25, 0x01,       /*   Logical Maximum (1) */ \
+    0x75, 0x01,       /*   Report Size (1) */ \
+    0x95, 0x02,       /*   Report Count (2) */ \
+    0x81, 0x02,       /*   Input (Data, Var, Abs) */ \
+    0x09, 0x51,       /*   Usage (Contact Identifier) */ \
+    0x15, 0x00,       /*   Logical Minimum (0) */ \
+    0x25, 0x3F,       /*   Logical Maximum (63) */ \
+    0x75, 0x06,       /*   Report Size (6) */ \
+    0x95, 0x01,       /*   Report Count (1) */ \
+    0x81, 0x02,       /*   Input (Data, Var, Abs) */ \
+    0x05, 0x01,       /*   Usage Page (Generic Desktop) */ \
+    0x26, 0x37, 0x04, /*   Logical Maximum (1079) */ \
+    0x75, 0x10,       /*   Report Size (16) */ \
+    0x55, 0x0E,       /*   Unit Exponent (-2) */ \
+    0x65, 0x11,       /*   Unit (Centimeter) */ \
+    0x09, 0x30,       /*   Usage (X) */ \
+    0x35, 0x00,       /*   Physical Minimum (0) */ \
+    0x46, 0xBC, 0x02, /*   Physical Maximum (700 = 7.00 cm) */ \
+    0x95, 0x01,       /*   Report Count (1) */ \
+    0x81, 0x02,       /*   Input (Data, Var, Abs) */ \
+    0x26, 0x5F, 0x09, /*   Logical Maximum (2399) */ \
+    0x46, 0x13, 0x06, /*   Physical Maximum (1555 = 15.55 cm) */ \
+    0x09, 0x31,       /*   Usage (Y) */ \
+    0x81, 0x02,       /*   Input (Data, Var, Abs) */ \
+    0xC0              /* End Collection */
+
+static UCHAR g_NvtHidReportDesc[] = {
+    0x05, 0x0D,                   /* Usage Page (Digitizer) */
+    0x09, 0x04,                   /* Usage (Touch Screen) */
+    0xA1, 0x01,                   /* Collection (Application) */
+    0x85, NVT_REPORT_ID_TOUCH,    /*   Report ID (1) */
+    NVT_CONTACT_DESC,
+    NVT_CONTACT_DESC,
+    NVT_CONTACT_DESC,
+    NVT_CONTACT_DESC,
+    NVT_CONTACT_DESC,
+    NVT_CONTACT_DESC,
+    NVT_CONTACT_DESC,
+    NVT_CONTACT_DESC,
+    NVT_CONTACT_DESC,
+    NVT_CONTACT_DESC,
+    0x05, 0x0D,                   /*   Usage Page (Digitizer) */
+    0x09, 0x54,                   /*   Usage (Contact Count) */
+    0x15, 0x00,                   /*   Logical Minimum (0) */
+    0x25, 0x0A,                   /*   Logical Maximum (10) */
+    0x75, 0x08,                   /*   Report Size (8) */
+    0x95, 0x01,                   /*   Report Count (1) */
+    0x81, 0x02,                   /*   Input (Data, Var, Abs) */
+    0x85, NVT_REPORT_ID_MAXCNT,   /*   Report ID (2) */
+    0x09, 0x55,                   /*   Usage (Contact Count Maximum) */
+    0x15, 0x00,                   /*   Logical Minimum (0) */
+    0x25, 0x0A,                   /*   Logical Maximum (10) */
+    0x75, 0x08,                   /*   Report Size (8) */
+    0x95, 0x01,                   /*   Report Count (1) */
+    0xB1, 0x02,                   /*   Feature (Data, Var, Abs) */
+    0xC0                          /* End Collection */
+};
+
+#pragma pack(push, 1)
+typedef struct _NVT_HID_CONTACT {
+    UCHAR  FlagsId; /* bit0=Tip, bit1=InRange, bits2..7=ContactId */
+    USHORT X;
+    USHORT Y;
+} NVT_HID_CONTACT, *PNVT_HID_CONTACT;
+
+typedef struct _NVT_HID_TOUCH_REPORT {
+    UCHAR           ReportId;
+    NVT_HID_CONTACT Contacts[NVT_MAX_FINGERS];
+    UCHAR           ContactCount;
+} NVT_HID_TOUCH_REPORT, *PNVT_HID_TOUCH_REPORT;
+#pragma pack(pop)
+
+typedef struct _NVT_MMIO_REGION {
+    PUCHAR Va;
+    SIZE_T Len;
+} NVT_MMIO_REGION;
+
+typedef struct _NVT_DEVICE_CTX {
+    NVT_MMIO_REGION Spi;
+    NVT_MMIO_REGION Gpio;
+    NVT_MMIO_REGION Top;
+    NVT_MMIO_REGION Infra;
+    NVT_MMIO_REGION IoCfgRt;
+    NVT_MMIO_REGION IoCfgLt;
+
+    KSPIN_LOCK SpiLock;
+    VHFHANDLE  VhfHandle;
+
+    PKTHREAD   PollThread;
+    KEVENT     StopEvent;
+    BOOLEAN    ThreadRunning;
+
+    BOOLEAN    Down[NVT_MAX_FINGERS];
+    USHORT     LastX[NVT_MAX_FINGERS];
+    USHORT     LastY[NVT_MAX_FINGERS];
+    BOOLEAN    AutoResync;
+    ULONG      FfStreak;
+    ULONG      ResyncOk;
+    ULONG      Errors;
+    ULONG      HighTicks;
+} NVT_DEVICE_CTX, *PNVT_DEVICE_CTX;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NVT_DEVICE_CTX, NvtGetContext)
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD NvtTouchDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE NvtTouchPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE NvtTouchReleaseHardware;
+EVT_VHF_ASYNC_OPERATION NvtVhfGetFeature;
+KSTART_ROUTINE NvtPollThread;
 
-typedef struct _NVT_DEVICE_CTX {
-    PVOID Spi3Va;
-    SIZE_T Spi3Len;
-} NVT_DEVICE_CTX, *PNVT_DEVICE_CTX;
+static __forceinline ULONG NvtRd(_In_ PUCHAR Base, _In_ ULONG Offset)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)(Base + Offset));
+}
 
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NVT_DEVICE_CTX, NvtGetContext)
+static __forceinline VOID NvtWr(_In_ PUCHAR Base, _In_ ULONG Offset, _In_ ULONG Value)
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Base + Offset), Value);
+}
 
-NTSTATUS
-DriverEntry(
+static __forceinline VOID NvtPinMode(_In_ PNVT_DEVICE_CTX Ctx, _In_ ULONG Pin, _In_ ULONG Func)
+{
+    ULONG off = 0x300UL + (Pin / 8UL) * 0x10UL;
+    ULONG sh = (Pin % 8UL) * 4UL;
+    ULONG val = NvtRd(Ctx->Gpio.Va, off);
+    val = (val & ~(0xFUL << sh)) | ((Func & 0xFUL) << sh);
+    NvtWr(Ctx->Gpio.Va, off, val);
+}
+
+static __forceinline BOOLEAN NvtIrqLevel(_In_ PNVT_DEVICE_CTX Ctx)
+{
+    return ((NvtRd(Ctx->Gpio.Va, 0x200UL) >> PIN_IRQ) & 1UL) != 0;
+}
+
+static VOID NvtHwSpi3Setup(_In_ PNVT_DEVICE_CTX Ctx)
+{
+    /* Enable input buffers & IRQ pull-up; never touch GPIO2 (reset). */
+    NvtWr(Ctx->IoCfgRt.Va, 0x60UL, NvtRd(Ctx->IoCfgRt.Va, 0x60UL) | (1UL << 5));
+    NvtWr(Ctx->IoCfgLt.Va, 0x40UL, NvtRd(Ctx->IoCfgLt.Va, 0x40UL) | (1UL << 4));
+    NvtWr(Ctx->IoCfgLt.Va, 0x60UL, NvtRd(Ctx->IoCfgLt.Va, 0x60UL) & ~(1UL << 4));
+    NvtWr(Ctx->IoCfgLt.Va, 0x80UL, NvtRd(Ctx->IoCfgLt.Va, 0x80UL) | (1UL << 4));
+
+    NvtPinMode(Ctx, PIN_IRQ, 0UL);
+    NvtWr(Ctx->Gpio.Va, 0x008UL, 1UL << PIN_IRQ); /* IRQ input */
+
+    NvtPinMode(Ctx, PIN_MO, 1UL);
+    NvtPinMode(Ctx, PIN_CS, 1UL);
+    NvtPinMode(Ctx, PIN_CLK, 1UL);
+    NvtPinMode(Ctx, PIN_MI, 1UL);
+
+    /* 26 MHz spi_sel, ungate SPI3, configure 1 MHz mode 0, PAD_SEL = 0 (SPI3_A) */
+    NvtWr(Ctx->Top.Va, 0x78UL, (3UL << 8) | (1UL << 15));
+    NvtWr(Ctx->Top.Va, 0x04UL, 1UL << 21);
+    NvtWr(Ctx->Infra.Va, 0xA8UL, 1UL << 10);
+    NvtWr(Ctx->Spi.Va, SPI_CMD, 4UL);
+    NvtWr(Ctx->Spi.Va, SPI_CMD, 0UL);
+    NvtWr(Ctx->Spi.Va, 0x28UL, 12UL | (12UL << 16));
+    NvtWr(Ctx->Spi.Va, 0x00UL, 5UL | (5UL << 16));
+    NvtWr(Ctx->Spi.Va, 0x24UL, 0UL);
+}
+
+static NTSTATUS NvtSpiTransferLocked(
+    _In_ PNVT_DEVICE_CTX Ctx,
+    _In_reads_opt_(Len) const UCHAR *Tx,
+    _Out_writes_opt_(Len) UCHAR *Rx,
+    _In_ ULONG Len
+)
+{
+    ULONG done = 0;
+    BOOLEAN paused = FALSE;
+
+    if (Len == 0 || Len > 256UL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    NvtWr(Ctx->Spi.Va, SPI_CMD, SPI_CMD_BASE | 4UL);
+    KeStallExecutionProcessor(1UL);
+    NvtWr(Ctx->Spi.Va, SPI_CMD, SPI_CMD_BASE);
+    (VOID)NvtRd(Ctx->Spi.Va, SPI_STATUS);
+
+    while (done < Len) {
+        ULONG count = ((Len - done) > 32UL) ? 32UL : (Len - done);
+        ULONG cmd = SPI_CMD_BASE;
+        ULONG timeout;
+
+        NvtWr(Ctx->Spi.Va, 0x04UL, ((count - 1UL) << 16) | 5UL);
+        for (ULONG i = 0; i < count; i += 4UL) {
+            ULONG word = 0;
+            for (ULONG j = 0; j < 4UL && (i + j) < count; j++) {
+                UCHAR b = (Tx != NULL) ? Tx[done + i + j] : 0;
+                word |= ((ULONG)b) << (8UL * j);
+            }
+            NvtWr(Ctx->Spi.Va, 0x10UL, word);
+        }
+
+        if ((done + count) < Len) {
+            cmd |= (1UL << 4);
+        }
+        NvtWr(Ctx->Spi.Va, SPI_CMD, cmd | (paused ? 2UL : 1UL));
+        KeStallExecutionProcessor(count * 8UL + 14UL);
+
+        for (timeout = 0; timeout < 2000UL; timeout++) {
+            if ((NvtRd(Ctx->Spi.Va, SPI_STATUS1) & 1UL) != 0) {
+                break;
+            }
+            KeStallExecutionProcessor(10UL);
+        }
+        if (timeout == 2000UL) {
+            NvtWr(Ctx->Spi.Va, SPI_CMD, SPI_CMD_BASE | 4UL);
+            NvtWr(Ctx->Spi.Va, SPI_CMD, SPI_CMD_BASE);
+            return STATUS_IO_TIMEOUT;
+        }
+
+        (VOID)NvtRd(Ctx->Spi.Va, SPI_STATUS);
+        paused = ((done + count) < Len);
+        for (ULONG i = 0; i < count; i += 4UL) {
+            ULONG word = NvtRd(Ctx->Spi.Va, 0x14UL);
+            for (ULONG j = 0; j < 4UL && (i + j) < count; j++) {
+                if (Rx != NULL) {
+                    Rx[done + i + j] = (UCHAR)(word >> (8UL * j));
+                }
+            }
+        }
+        done += count;
+    }
+
+    KeStallExecutionProcessor(5UL);
+    return paused ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+}
+
+static NTSTATUS NvtSpiTransfer(
+    _In_ PNVT_DEVICE_CTX Ctx,
+    _In_reads_opt_(Len) const UCHAR *Tx,
+    _Out_writes_opt_(Len) UCHAR *Rx,
+    _In_ ULONG Len
+)
+{
+    KIRQL oldIrql;
+    NTSTATUS status;
+    KeAcquireSpinLock(&Ctx->SpiLock, &oldIrql);
+    status = NvtSpiTransferLocked(Ctx, Tx, Rx, Len);
+    KeReleaseSpinLock(&Ctx->SpiLock, oldIrql);
+    return status;
+}
+
+static NTSTATUS NvtSetPage(_In_ PNVT_DEVICE_CTX Ctx, _In_ ULONG Addr)
+{
+    UCHAR buf[3];
+    buf[0] = 0xFF;
+    buf[1] = (UCHAR)((Addr >> 15) & 0xFFUL);
+    buf[2] = (UCHAR)((Addr >> 7) & 0xFFUL);
+    return NvtSpiTransfer(Ctx, buf, NULL, sizeof(buf));
+}
+
+static NTSTATUS NvtReadNoPage(
+    _In_ PNVT_DEVICE_CTX Ctx,
+    _In_ UCHAR Off,
+    _Out_writes_(Length) UCHAR *Data,
+    _In_ ULONG Length
+)
+{
+    UCHAR tx[128];
+    UCHAR rx[128];
+    NTSTATUS status;
+
+    if (Length > 126UL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(tx, Length + 2UL);
+    RtlZeroMemory(rx, Length + 2UL);
+    tx[0] = (UCHAR)(Off & 0x7F);
+
+    status = NvtSpiTransfer(Ctx, tx, rx, Length + 2UL);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlCopyMemory(Data, rx + 2, Length);
+    return STATUS_SUCCESS;
+}
+
+static VOID NvtLatchAndFlush(_In_ PNVT_DEVICE_CTX Ctx)
+{
+    UCHAR tmp[8] = { 0 };
+    (VOID)NvtSetPage(Ctx, NVT_EVENT_BUF);
+    (VOID)NvtReadNoPage(Ctx, 0x00, tmp, sizeof(tmp));
+}
+
+static BOOLEAN NvtIsAllFf(_In_reads_(6) const UCHAR *B)
+{
+    for (ULONG i = 0; i < 6UL; i++) {
+        if (B[i] != 0xFF) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOLEAN NvtIsFwInfoEcho(_In_reads_(6) const UCHAR *B)
+{
+    return (B[0] == 0x0A && B[1] == 0xF5 && B[2] == 0x10 &&
+            B[3] == 0x24 && B[4] == 0x04 && B[5] == 0x38);
+}
+
+static BOOLEAN NvtChecksumOk(_In_reads_(NVT_REPORT_LEN) const UCHAR *B)
+{
+    UCHAR sum = 0;
+    for (ULONG i = 0; i < 64UL; i++) {
+        sum = (UCHAR)(sum + B[i]);
+    }
+    return ((UCHAR)((UCHAR)(~sum) + 1U) == B[64]);
+}
+
+static VOID NvtSubmitHidReport(_In_ PNVT_DEVICE_CTX Ctx, _In_ PNVT_HID_TOUCH_REPORT Report)
+{
+    HID_XFER_PACKET packet;
+    if (Ctx->VhfHandle == NULL) {
+        return;
+    }
+    packet.reportBuffer = (PUCHAR)Report;
+    packet.reportBufferLen = sizeof(*Report);
+    packet.reportId = NVT_REPORT_ID_TOUCH;
+    (VOID)VhfReadReportSubmit(Ctx->VhfHandle, &packet);
+}
+
+static VOID NvtReleaseAll(_In_ PNVT_DEVICE_CTX Ctx)
+{
+    NVT_HID_TOUCH_REPORT rep;
+    UCHAR count = 0;
+
+    RtlZeroMemory(&rep, sizeof(rep));
+    rep.ReportId = NVT_REPORT_ID_TOUCH;
+
+    for (ULONG w = 0; w < NVT_MAX_FINGERS; w++) {
+        if (Ctx->Down[w]) {
+            rep.Contacts[count].FlagsId = (UCHAR)((w & 0x3FUL) << 2); /* Tip=0, InRange=0 */
+            rep.Contacts[count].X = Ctx->LastX[w];
+            rep.Contacts[count].Y = Ctx->LastY[w];
+            count++;
+            Ctx->Down[w] = FALSE;
+        }
+    }
+    if (count > 0) {
+        rep.ContactCount = count;
+        NvtSubmitHidReport(Ctx, &rep);
+    }
+}
+
+static VOID NvtProcessPacket(_In_ PNVT_DEVICE_CTX Ctx, _In_reads_(NVT_REPORT_LEN) const UCHAR *Buf)
+{
+    BOOLEAN seen[NVT_MAX_FINGERS] = { FALSE };
+    USHORT nx[NVT_MAX_FINGERS] = { 0 };
+    USHORT ny[NVT_MAX_FINGERS] = { 0 };
+    BOOLEAN recover = TRUE;
+    BOOLEAN wdt = TRUE;
+    BOOLEAN changed = FALSE;
+    NVT_HID_TOUCH_REPORT rep;
+    UCHAR count = 0;
+
+    for (ULONG i = 0; i < 6UL; i++) {
+        if (Buf[i] != 0x77) {
+            recover = FALSE;
+        }
+        if (Buf[i] != 0xFD && Buf[i] != 0xFE) {
+            wdt = FALSE;
+        }
+    }
+    if (recover || wdt) {
+        return;
+    }
+
+    for (ULONG i = 0; i < NVT_MAX_FINGERS; i++) {
+        ULONG at = 6UL * i;
+        ULONG which = (ULONG)(Buf[at] >> 3);
+        ULONG kind = (ULONG)(Buf[at] & 0x07);
+        ULONG x, y;
+
+        if (kind != 1UL && kind != 2UL) {
+            continue;
+        }
+        if (which == 0UL || which > NVT_MAX_FINGERS) {
+            return;
+        }
+        which--;
+        if (seen[which]) {
+            return;
+        }
+        x = (((ULONG)Buf[at + 1]) << 4) | (ULONG)(Buf[at + 3] >> 4);
+        y = (((ULONG)Buf[at + 2]) << 4) | (ULONG)(Buf[at + 3] & 0x0F);
+        if (x > NVT_PANEL_WIDTH || y > NVT_PANEL_HEIGHT) {
+            return;
+        }
+        if (x >= NVT_PANEL_WIDTH) {
+            x = NVT_PANEL_WIDTH - 1UL;
+        }
+        if (y >= NVT_PANEL_HEIGHT) {
+            y = NVT_PANEL_HEIGHT - 1UL;
+        }
+        seen[which] = TRUE;
+        nx[which] = (USHORT)x;
+        ny[which] = (USHORT)y;
+    }
+
+    RtlZeroMemory(&rep, sizeof(rep));
+    rep.ReportId = NVT_REPORT_ID_TOUCH;
+
+    for (ULONG w = 0; w < NVT_MAX_FINGERS; w++) {
+        if (seen[w]) {
+            if (!Ctx->Down[w] || nx[w] != Ctx->LastX[w] || ny[w] != Ctx->LastY[w]) {
+                changed = TRUE;
+            }
+            rep.Contacts[count].FlagsId = (UCHAR)(0x03U | ((w & 0x3FUL) << 2)); /* Tip=1, InRange=1 */
+            rep.Contacts[count].X = nx[w];
+            rep.Contacts[count].Y = ny[w];
+            count++;
+            Ctx->LastX[w] = nx[w];
+            Ctx->LastY[w] = ny[w];
+            Ctx->Down[w] = TRUE;
+        } else if (Ctx->Down[w]) {
+            changed = TRUE;
+            rep.Contacts[count].FlagsId = (UCHAR)((w & 0x3FUL) << 2); /* Tip=0, InRange=0 */
+            rep.Contacts[count].X = Ctx->LastX[w];
+            rep.Contacts[count].Y = Ctx->LastY[w];
+            count++;
+            Ctx->Down[w] = FALSE;
+        }
+    }
+
+    if (changed) {
+        rep.ContactCount = count;
+        NvtSubmitHidReport(Ctx, &rep);
+    }
+}
+
+VOID NvtPollThread(_In_ PVOID StartContext)
+{
+    PNVT_DEVICE_CTX ctx = (PNVT_DEVICE_CTX)StartContext;
+    UCHAR buf[NVT_REPORT_LEN];
+    LARGE_INTEGER delay;
+
+    NvtLatchAndFlush(ctx);
+
+    for (;;) {
+        BOOLEAN irqLow;
+        ULONG waitMs = 2UL;
+
+        if (KeReadStateEvent(&ctx->StopEvent) != 0) {
+            break;
+        }
+
+        irqLow = !NvtIrqLevel(ctx);
+        if (irqLow) {
+            waitMs = 1UL;
+            ctx->HighTicks = 0;
+            if (ctx->AutoResync) {
+                NvtLatchAndFlush(ctx);
+            }
+            RtlZeroMemory(buf, sizeof(buf));
+            if (!NT_SUCCESS(NvtReadNoPage(ctx, 0x00, buf, NVT_REPORT_LEN))) {
+                ctx->Errors++;
+            } else {
+                ctx->Errors = 0;
+                if (NvtIsAllFf(buf)) {
+                    ctx->FfStreak++;
+                    if (!ctx->AutoResync && ctx->FfStreak >= 2UL) {
+                        NvtLatchAndFlush(ctx);
+                        if (NT_SUCCESS(NvtReadNoPage(ctx, 0x00, buf, NVT_REPORT_LEN)) &&
+                            !NvtIsAllFf(buf) && !NvtIsFwInfoEcho(buf)) {
+                            ctx->ResyncOk++;
+                            if (ctx->ResyncOk >= 2UL) {
+                                ctx->AutoResync = TRUE;
+                            }
+                        }
+                    }
+                } else {
+                    ctx->FfStreak = 0;
+                }
+
+                if (NvtIsFwInfoEcho(buf)) {
+                    (VOID)NvtReadNoPage(ctx, 0x00, buf, NVT_REPORT_LEN);
+                }
+
+                if (!NvtIsAllFf(buf) && !NvtIsFwInfoEcho(buf) && NvtChecksumOk(buf)) {
+                    NvtProcessPacket(ctx, buf);
+                }
+            }
+
+            if (ctx->Errors >= 10UL) {
+                NvtReleaseAll(ctx);
+                NvtHwSpi3Setup(ctx);
+                delay.QuadPart = -50000LL; /* 5 ms */
+                (VOID)KeWaitForSingleObject(&ctx->StopEvent, Executive, KernelMode, FALSE, &delay);
+                NvtLatchAndFlush(ctx);
+                ctx->Errors = 0;
+                ctx->FfStreak = 0;
+            }
+        } else {
+            ctx->FfStreak = 0;
+            if (++ctx->HighTicks >= 20UL) {
+                NvtReleaseAll(ctx);
+                ctx->HighTicks = 20UL;
+            }
+        }
+
+        delay.QuadPart = -((LONGLONG)waitMs * 10000LL);
+        if (KeWaitForSingleObject(&ctx->StopEvent, Executive, KernelMode, FALSE, &delay) == STATUS_WAIT_0) {
+            break;
+        }
+    }
+
+    NvtReleaseAll(ctx);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+VOID NvtVhfGetFeature(
+    _In_ PVOID VhfClientContext,
+    _In_ VHFOPERATIONHANDLE VhfOperationHandle,
+    _In_opt_ PVOID VhfOperationContext,
+    _In_ PHID_XFER_PACKET HidTransferPacket
+)
+{
+    UNREFERENCED_PARAMETER(VhfClientContext);
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+
+    if (HidTransferPacket->reportId == NVT_REPORT_ID_MAXCNT &&
+        HidTransferPacket->reportBuffer != NULL &&
+        HidTransferPacket->reportBufferLen >= 2UL) {
+        HidTransferPacket->reportBuffer[0] = NVT_REPORT_ID_MAXCNT;
+        HidTransferPacket->reportBuffer[1] = (UCHAR)NVT_MAX_FINGERS;
+        VhfAsyncOperationComplete(VhfOperationHandle, STATUS_SUCCESS);
+        return;
+    }
+
+    VhfAsyncOperationComplete(VhfOperationHandle, STATUS_NOT_SUPPORTED);
+}
+
+static VOID NvtUnmapRegion(_Inout_ NVT_MMIO_REGION *R)
+{
+    if (R->Va != NULL) {
+        MmUnmapIoSpace(R->Va, R->Len);
+        R->Va = NULL;
+        R->Len = 0;
+    }
+}
+
+static NTSTATUS NvtMapRegion(_Out_ NVT_MMIO_REGION *R, _In_ PHYSICAL_ADDRESS Pa, _In_ SIZE_T Len)
+{
+    R->Va = (PUCHAR)MmMapIoSpaceEx(Pa, Len, PAGE_READWRITE | PAGE_NOCACHE);
+    if (R->Va == NULL) {
+        R->Len = 0;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    R->Len = Len;
+    return STATUS_SUCCESS;
+}
+
+static VOID NvtCleanupAll(_In_ PNVT_DEVICE_CTX Ctx)
+{
+    if (Ctx->ThreadRunning && Ctx->PollThread != NULL) {
+        KeSetEvent(&Ctx->StopEvent, IO_NO_INCREMENT, FALSE);
+        (VOID)KeWaitForSingleObject(Ctx->PollThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Ctx->PollThread);
+        Ctx->PollThread = NULL;
+        Ctx->ThreadRunning = FALSE;
+    }
+    if (Ctx->VhfHandle != NULL) {
+        VhfDelete(Ctx->VhfHandle, TRUE);
+        Ctx->VhfHandle = NULL;
+    }
+    NvtUnmapRegion(&Ctx->Spi);
+    NvtUnmapRegion(&Ctx->Gpio);
+    NvtUnmapRegion(&Ctx->Top);
+    NvtUnmapRegion(&Ctx->Infra);
+    NvtUnmapRegion(&Ctx->IoCfgRt);
+    NvtUnmapRegion(&Ctx->IoCfgLt);
+}
+
+NTSTATUS DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
     _In_ PUNICODE_STRING RegistryPath
 )
@@ -37,67 +651,153 @@ DriverEntry(
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
 }
 
-NTSTATUS
-NvtTouchDeviceAdd(
+NTSTATUS NvtTouchDeviceAdd(
     _In_ WDFDRIVER Driver,
     _Inout_ PWDFDEVICE_INIT DeviceInit
 )
 {
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDFDEVICE device;
+    PNVT_DEVICE_CTX ctx;
+    NTSTATUS status;
+
     UNREFERENCED_PARAMETER(Driver);
 
-    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = NvtTouchPrepareHardware;
     pnp.EvtDeviceReleaseHardware = NvtTouchReleaseHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
-    WDF_OBJECT_ATTRIBUTES attrs;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, NVT_DEVICE_CTX);
-
-    WDFDEVICE device;
-    NTSTATUS status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
+    status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
     if (!NT_SUCCESS(status)) {
         return status;
     }
+
+    ctx = NvtGetContext(device);
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    KeInitializeSpinLock(&ctx->SpiLock);
+    KeInitializeEvent(&ctx->StopEvent, NotificationEvent, FALSE);
+
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-NvtTouchPrepareHardware(
+NTSTATUS NvtTouchPrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
     _In_ WDFCMRESLIST ResourcesTranslated
 )
 {
-    UNREFERENCED_PARAMETER(ResourcesRaw);
     PNVT_DEVICE_CTX ctx = NvtGetContext(Device);
-    ctx->Spi3Va = NULL;
-    ctx->Spi3Len = 0;
-
     ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
+    VHF_CONFIG vhfConfig;
+    HANDLE threadHandle = NULL;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+
     for (ULONG i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (d->Type == CmResourceTypeMemory) {
-            ctx->Spi3Va = MmMapIoSpaceEx(d->u.Memory.Start, d->u.Memory.Length, PAGE_READWRITE | PAGE_NOCACHE);
-            ctx->Spi3Len = d->u.Memory.Length;
-            break;
+        if (d->Type != CmResourceTypeMemory) {
+            continue;
+        }
+        ULONGLONG base = (ULONGLONG)d->u.Memory.Start.QuadPart;
+        SIZE_T len = (SIZE_T)d->u.Memory.Length;
+
+        if (base == MT6785_SPI3_PHYS) {
+            status = NvtMapRegion(&ctx->Spi, d->u.Memory.Start, len);
+        } else if (base == MT6785_GPIO_PHYS) {
+            status = NvtMapRegion(&ctx->Gpio, d->u.Memory.Start, len);
+        } else if (base == MT6785_TOP_PHYS) {
+            status = NvtMapRegion(&ctx->Top, d->u.Memory.Start, len);
+        } else if (base == MT6785_INFRA_PHYS) {
+            status = NvtMapRegion(&ctx->Infra, d->u.Memory.Start, len);
+        } else if (base == MT6785_IOCFG_RT_PHYS) {
+            status = NvtMapRegion(&ctx->IoCfgRt, d->u.Memory.Start, len);
+        } else if (base == MT6785_IOCFG_LT_PHYS) {
+            status = NvtMapRegion(&ctx->IoCfgLt, d->u.Memory.Start, len);
+        } else {
+            status = STATUS_SUCCESS;
+        }
+        if (!NT_SUCCESS(status)) {
+            NvtCleanupAll(ctx);
+            return status;
         }
     }
-    return (ctx->Spi3Va != NULL) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+
+    if (ctx->Spi.Va == NULL || ctx->Gpio.Va == NULL || ctx->Top.Va == NULL ||
+        ctx->Infra.Va == NULL || ctx->IoCfgRt.Va == NULL || ctx->IoCfgLt.Va == NULL) {
+        NvtCleanupAll(ctx);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    NvtHwSpi3Setup(ctx);
+
+    VHF_CONFIG_INIT(
+        &vhfConfig,
+        WdfDeviceWdmGetDeviceObject(Device),
+        (USHORT)sizeof(g_NvtHidReportDesc),
+        g_NvtHidReportDesc
+    );
+    vhfConfig.VendorID = NVT_VENDOR_ID;
+    vhfConfig.ProductID = NVT_PRODUCT_ID;
+    vhfConfig.VersionNumber = NVT_VERSION_NUMBER;
+    vhfConfig.VhfClientContext = ctx;
+    vhfConfig.EvtVhfAsyncOperationGetFeature = NvtVhfGetFeature;
+
+    status = VhfCreate(&vhfConfig, &ctx->VhfHandle);
+    if (!NT_SUCCESS(status)) {
+        NvtCleanupAll(ctx);
+        return status;
+    }
+
+    status = VhfStart(ctx->VhfHandle);
+    if (!NT_SUCCESS(status)) {
+        NvtCleanupAll(ctx);
+        return status;
+    }
+
+    KeClearEvent(&ctx->StopEvent);
+    status = PsCreateSystemThread(
+        &threadHandle,
+        THREAD_ALL_ACCESS,
+        NULL,
+        NULL,
+        NULL,
+        NvtPollThread,
+        ctx
+    );
+    if (!NT_SUCCESS(status)) {
+        NvtCleanupAll(ctx);
+        return status;
+    }
+
+    status = ObReferenceObjectByHandle(
+        threadHandle,
+        THREAD_ALL_ACCESS,
+        *PsThreadType,
+        KernelMode,
+        (PVOID *)&ctx->PollThread,
+        NULL
+    );
+    ZwClose(threadHandle);
+    if (!NT_SUCCESS(status)) {
+        ctx->PollThread = NULL;
+        KeSetEvent(&ctx->StopEvent, IO_NO_INCREMENT, FALSE);
+        NvtCleanupAll(ctx);
+        return status;
+    }
+    ctx->ThreadRunning = TRUE;
+    return STATUS_SUCCESS;
 }
 
-NTSTATUS
-NvtTouchReleaseHardware(
+NTSTATUS NvtTouchReleaseHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesTranslated
 )
 {
     UNREFERENCED_PARAMETER(ResourcesTranslated);
-    PNVT_DEVICE_CTX ctx = NvtGetContext(Device);
-    if (ctx->Spi3Va != NULL) {
-        MmUnmapIoSpace(ctx->Spi3Va, ctx->Spi3Len);
-        ctx->Spi3Va = NULL;
-        ctx->Spi3Len = 0;
-    }
+    NvtCleanupAll(NvtGetContext(Device));
     return STATUS_SUCCESS;
 }
