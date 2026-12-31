@@ -13,9 +13,24 @@
  *   - Uses EVENT_BUF (0x22D00) nopage reads after initial latch & flush.
  */
 #include <ntddk.h>
+#include <ntstrsafe.h>
 #include <wdf.h>
 #include <hidport.h>
 #include <vhf.h>
+
+#define RAMOOPS_CONSOLE_PHYS   0x4D09F000ULL
+#define RAMOOPS_CONSOLE_SIZE   0x00040000UL
+#define RAMOOPS_SIG            0x43474244UL /* "DBGC" */
+
+typedef struct _RAMOOPS_HDR {
+    volatile ULONG Sig;
+    volatile ULONG Start;
+    volatile ULONG Size;
+} RAMOOPS_HDR;
+
+static PUCHAR g_RamoopsVa = NULL;
+static KSPIN_LOCK g_LogLock;
+static BOOLEAN g_LogLockInited = FALSE;
 
 #define MT6785_SPI3_PHYS       0x11013000ULL
 #define MT6785_GPIO_PHYS       0x10005000ULL
@@ -168,6 +183,57 @@ typedef struct _NVT_DEVICE_CTX {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NVT_DEVICE_CTX, NvtGetContext)
 
+static VOID NvtRamoopsInit(VOID)
+{
+    PHYSICAL_ADDRESS pa;
+    if (!g_LogLockInited) {
+        KeInitializeSpinLock(&g_LogLock);
+        g_LogLockInited = TRUE;
+    }
+    if (g_RamoopsVa == NULL) {
+        pa.QuadPart = (LONGLONG)RAMOOPS_CONSOLE_PHYS;
+        g_RamoopsVa = (PUCHAR)MmMapIoSpaceEx(pa, RAMOOPS_CONSOLE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+}
+
+static VOID NvtRamoopsWrite(_In_reads_(Len) const CHAR *Buf, _In_ ULONG Len)
+{
+    RAMOOPS_HDR *hdr;
+    volatile UCHAR *data;
+    ULONG cap, at, size;
+    KIRQL oldIrql;
+
+    if (g_RamoopsVa == NULL || Len == 0 || !g_LogLockInited) {
+        return;
+    }
+    hdr = (RAMOOPS_HDR *)g_RamoopsVa;
+    data = (volatile UCHAR *)(g_RamoopsVa + sizeof(RAMOOPS_HDR));
+    cap = RAMOOPS_CONSOLE_SIZE - (ULONG)sizeof(RAMOOPS_HDR);
+
+    KeAcquireSpinLock(&g_LogLock, &oldIrql);
+    if (hdr->Sig != RAMOOPS_SIG || hdr->Start >= cap || hdr->Size > cap) {
+        hdr->Sig = RAMOOPS_SIG;
+        hdr->Start = 0;
+        hdr->Size = 0;
+    }
+    at = hdr->Start;
+    size = hdr->Size;
+    for (ULONG i = 0; i < Len; i++) {
+        data[at] = (UCHAR)Buf[i];
+        at++;
+        if (at == cap) {
+            at = 0;
+        }
+        if (size < cap) {
+            size++;
+        }
+    }
+    hdr->Start = at;
+    hdr->Size = size;
+    KeMemoryBarrier();
+    KeReleaseSpinLock(&g_LogLock, oldIrql);
+}
+
 static VOID NvtLog(_In_z_ PCSTR Msg)
 {
     UNICODE_STRING path;
@@ -176,11 +242,14 @@ static VOID NvtLog(_In_z_ PCSTR Msg)
     HANDLE hFile = NULL;
     SIZE_T len = 0;
 
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return;
-    }
     while (Msg[len] != '\0' && len < 256) {
         len++;
+    }
+    NvtRamoopsInit();
+    NvtRamoopsWrite(Msg, (ULONG)len);
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
     }
     RtlInitUnicodeString(&path, L"\\??\\X:\\nvt_touch.log");
     InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -199,6 +268,17 @@ static VOID NvtLog(_In_z_ PCSTR Msg)
         (VOID)ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, (PVOID)Msg, (ULONG)len, NULL, NULL);
         ZwClose(hFile);
     }
+}
+
+static VOID NvtLogFmt(_In_z_ _Printf_format_string_ PCSTR Fmt, ...)
+{
+    CHAR buf[192];
+    va_list args;
+    va_start(args, Fmt);
+    if (NT_SUCCESS(RtlStringCbVPrintfA(buf, sizeof(buf), Fmt, args))) {
+        NvtLog(buf);
+    }
+    va_end(args);
 }
 
 DRIVER_INITIALIZE DriverEntry;
@@ -536,8 +616,11 @@ VOID NvtPollThread(_In_ PVOID StartContext)
     PNVT_DEVICE_CTX ctx = (PNVT_DEVICE_CTX)StartContext;
     UCHAR buf[NVT_REPORT_LEN];
     LARGE_INTEGER delay;
+    ULONG pktLogs = 0;
+    ULONG irqLogs = 0;
 
     NvtLatchAndFlush(ctx);
+    NvtLogFmt("WIN_NVT: poll start irq=%u\r\n", NvtIrqLevel(ctx) ? 1UL : 0UL);
 
     for (;;) {
         BOOLEAN irqLow;
@@ -579,8 +662,19 @@ VOID NvtPollThread(_In_ PVOID StartContext)
                     (VOID)NvtReadNoPage(ctx, 0x00, buf, NVT_REPORT_LEN);
                 }
 
-                if (!NvtIsAllFf(buf) && !NvtIsFwInfoEcho(buf) && NvtChecksumOk(buf)) {
-                    NvtProcessPacket(ctx, buf);
+                if (!NvtIsAllFf(buf) && !NvtIsFwInfoEcho(buf)) {
+                    BOOLEAN ok = NvtChecksumOk(buf);
+                    if (++pktLogs <= 5UL) {
+                        NvtLogFmt("WIN_NVT: pkt#%lu cs=%u %02x%02x%02x%02x%02x%02x b64=%02x\r\n",
+                            pktLogs, ok ? 1UL : 0UL,
+                            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[64]);
+                    }
+                    if (ok) {
+                        NvtProcessPacket(ctx, buf);
+                    }
+                } else if (++irqLogs <= 5UL) {
+                    NvtLogFmt("WIN_NVT: raw#%lu %02x%02x%02x%02x%02x%02x\r\n",
+                        irqLogs, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]);
                 }
             }
 
@@ -683,7 +777,7 @@ NTSTATUS DriverEntry(
     NTSTATUS status;
     WDF_DRIVER_CONFIG_INIT(&config, NvtTouchDeviceAdd);
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
-    NvtLog(NT_SUCCESS(status) ? "nvt: DriverEntry ok\r\n" : "nvt: DriverEntry fail\r\n");
+    NvtLogFmt("WIN_NVT: DriverEntry st=0x%08lx\r\n", (ULONG)status);
     return status;
 }
 
@@ -733,6 +827,8 @@ NTSTATUS NvtTouchPrepareHardware(
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
+    NvtLogFmt("WIN_NVT: PrepareHw count=%lu\r\n", count);
+
     for (ULONG i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
         if (d->Type != CmResourceTypeMemory) {
@@ -740,6 +836,7 @@ NTSTATUS NvtTouchPrepareHardware(
         }
         ULONGLONG base = (ULONGLONG)d->u.Memory.Start.QuadPart;
         SIZE_T len = (SIZE_T)d->u.Memory.Length;
+        NvtLogFmt("WIN_NVT: mem pa=0x%I64x len=0x%Ix\r\n", base, len);
 
         if (base == MT6785_SPI3_PHYS) {
             status = NvtMapRegion(&ctx->Spi, d->u.Memory.Start, len);
@@ -785,20 +882,18 @@ NTSTATUS NvtTouchPrepareHardware(
     vhfConfig.EvtVhfAsyncOperationGetFeature = NvtVhfGetFeature;
 
     status = VhfCreate(&vhfConfig, &ctx->VhfHandle);
+    NvtLogFmt("WIN_NVT: VhfCreate st=0x%08lx\r\n", (ULONG)status);
     if (!NT_SUCCESS(status)) {
-        NvtLog("nvt: VhfCreate FAILED\r\n");
         NvtCleanupAll(ctx);
         return status;
     }
-    NvtLog("nvt: VhfCreate ok\r\n");
 
     status = VhfStart(ctx->VhfHandle);
+    NvtLogFmt("WIN_NVT: VhfStart st=0x%08lx\r\n", (ULONG)status);
     if (!NT_SUCCESS(status)) {
-        NvtLog("nvt: VhfStart FAILED\r\n");
         NvtCleanupAll(ctx);
         return status;
     }
-    NvtLog("nvt: VhfStart ok\r\n");
 
     KeClearEvent(&ctx->StopEvent);
     status = PsCreateSystemThread(
