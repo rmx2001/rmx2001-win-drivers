@@ -21,9 +21,14 @@ if (-not (Test-Path $ResolvedDrivers)) { throw "Missing $ResolvedDrivers" }
 if (Test-Path $Mount) { Remove-Item -Recurse -Force $Mount }
 New-Item -ItemType Directory -Force -Path $Mount | Out-Null
 
+$wimInfo = dism /Get-WimInfo /WimFile:$Wim
+if ($LASTEXITCODE -ne 0) { throw "Get-WimInfo failed for $Wim" }
+$indices = @($wimInfo | ForEach-Object { if ($_ -match '^Index\s*:\s*(\d+)') { [int]$matches[1] } })
+if ($indices.Count -eq 0) { $indices = @(1) }
+
 $certs = Get-ChildItem -Path $ResolvedDrivers -Recurse -Filter "*.cer" -ErrorAction SilentlyContinue
 
-foreach ($idx in 1, 2) {
+foreach ($idx in $indices) {
     Write-Host "=== Mounting boot.wim index $idx ==="
     dism /Mount-Wim /WimFile:$Wim /Index:$idx /MountDir:$Mount
     if ($LASTEXITCODE -ne 0) { throw "Mount failed for index $idx" }

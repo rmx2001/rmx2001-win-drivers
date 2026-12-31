@@ -168,6 +168,39 @@ typedef struct _NVT_DEVICE_CTX {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NVT_DEVICE_CTX, NvtGetContext)
 
+static VOID NvtLog(_In_z_ PCSTR Msg)
+{
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile = NULL;
+    SIZE_T len = 0;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    while (Msg[len] != '\0' && len < 256) {
+        len++;
+    }
+    RtlInitUnicodeString(&path, L"\\??\\X:\\nvt_touch.log");
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(
+            &hFile,
+            FILE_APPEND_DATA | SYNCHRONIZE,
+            &oa,
+            &iosb,
+            NULL,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN_IF,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+            NULL,
+            0))) {
+        (VOID)ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, (PVOID)Msg, (ULONG)len, NULL, NULL);
+        ZwClose(hFile);
+    }
+}
+
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD NvtTouchDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE NvtTouchPrepareHardware;
@@ -648,7 +681,9 @@ NTSTATUS DriverEntry(
 {
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, NvtTouchDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    NvtLog(NT_SUCCESS(status) ? "nvt: DriverEntry ok\r\n" : "nvt: DriverEntry fail\r\n");
+    return status;
 }
 
 NTSTATUS NvtTouchDeviceAdd(
@@ -728,9 +763,11 @@ NTSTATUS NvtTouchPrepareHardware(
 
     if (ctx->Spi.Va == NULL || ctx->Gpio.Va == NULL || ctx->Top.Va == NULL ||
         ctx->Infra.Va == NULL || ctx->IoCfgRt.Va == NULL || ctx->IoCfgLt.Va == NULL) {
+        NvtLog("nvt: missing MMIO region\r\n");
         NvtCleanupAll(ctx);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    NvtLog("nvt: all 6 MMIO regions mapped\r\n");
 
     NvtHwSpi3Setup(ctx);
 
@@ -748,15 +785,19 @@ NTSTATUS NvtTouchPrepareHardware(
 
     status = VhfCreate(&vhfConfig, &ctx->VhfHandle);
     if (!NT_SUCCESS(status)) {
+        NvtLog("nvt: VhfCreate FAILED\r\n");
         NvtCleanupAll(ctx);
         return status;
     }
+    NvtLog("nvt: VhfCreate ok\r\n");
 
     status = VhfStart(ctx->VhfHandle);
     if (!NT_SUCCESS(status)) {
+        NvtLog("nvt: VhfStart FAILED\r\n");
         NvtCleanupAll(ctx);
         return status;
     }
+    NvtLog("nvt: VhfStart ok\r\n");
 
     KeClearEvent(&ctx->StopEvent);
     status = PsCreateSystemThread(
