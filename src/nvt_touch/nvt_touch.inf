@@ -7,7 +7,8 @@ Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ManufacturerName%
 CatalogFile = nvt_touch.cat
-DriverVer   = 12/31/2026,1.5.0.0
+DriverVer   = 12/31/2026,1.6.0.0
+PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
@@ -19,9 +20,9 @@ DefaultDestDir = 13
 nvt_touch.sys = 1,,
 
 [Manufacturer]
-%ManufacturerName% = Standard,NTARM64
+%ManufacturerName% = Standard,NTARM64.10.0...16299
 
-[Standard.NTARM64]
+[Standard.NTARM64.10.0...16299]
 %NvtTouch.DeviceDesc% = NvtTouch_Install, ACPI\NVT36672
 
 [NvtTouch_Install.NT]
@@ -38,7 +39,8 @@ HKR,,"LowerFilters",0x00010008,"vhf"
 
 [NvtTouch_Install.NT.Services]
 AddService = nvt_touch,0x00000002,NvtTouch_Service
-AddService = vhf,,Vhf_Service
+Include    = hidvhf.inf
+Needs      = vhfservice.NT.Services
 
 [NvtTouch_Service]
 DisplayName    = %NvtTouch.SVCDESC%
@@ -47,17 +49,8 @@ StartType      = 3
 ErrorControl   = 1
 ServiceBinary  = %13%\nvt_touch.sys
 
-[Vhf_Service]
-DisplayName    = %Vhf.SVCDESC%
-ServiceType    = 1
-StartType      = 3
-ErrorControl   = 1
-LoadOrderGroup = Base
-ServiceBinary  = %12%\vhf.sys
-
 [Strings]
 ManufacturerName    = "RMX2001 Community"
 DiskName            = "RMX2001 Windows ARM64 Driver Disk"
 NvtTouch.DeviceDesc = "Novatek NT36672C SPI3 Touch Screen (RMX2001)"
 NvtTouch.SVCDESC    = "RMX2001 NT36672C Touch Service"
-Vhf.SVCDESC         = "Virtual HID Framework (VHF) Driver"
