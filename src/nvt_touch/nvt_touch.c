@@ -31,6 +31,125 @@ static PUCHAR g_RamoopsVa = NULL;
 static KSPIN_LOCK g_LogLock;
 static BOOLEAN g_LogLockInited = FALSE;
 
+/* Live OVL0 framebuffer beacon so boot state is visible right on the Setup screen. */
+static PUCHAR g_FbVa = NULL;
+static SIZE_T g_FbLen = 0;
+static ULONG  g_FbPitch = 0;
+static ULONG  g_FbBpp = 0;
+static ULONG  g_FbWidth = 0;
+static ULONG  g_FbHeight = 0;
+static BOOLEAN g_FbTried = FALSE;
+
+static VOID NvtFbInit(VOID)
+{
+    PHYSICAL_ADDRESS pa;
+    PUCHAR clkVa = NULL;
+    ULONG gates;
+
+    if (g_FbTried || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    g_FbTried = TRUE;
+
+    pa.QuadPart = 0x14000000LL;
+    clkVa = (PUCHAR)MmMapIoSpaceEx(pa, 0x1000UL, PAGE_READWRITE | PAGE_NOCACHE);
+    if (clkVa == NULL) {
+        return;
+    }
+    gates = READ_REGISTER_ULONG((volatile ULONG *)(clkVa + 0x100UL));
+    MmUnmapIoSpace(clkVa, 0x1000UL);
+
+    for (ULONG engine = 0; engine < 3UL; engine++) {
+        PUCHAR ovlVa;
+        ULONG active;
+        ULONG layerCount;
+
+        if ((gates & (1UL << (20UL + engine))) != 0) {
+            continue;
+        }
+        pa.QuadPart = (LONGLONG)(0x14008000ULL + (ULONGLONG)engine * 0x1000ULL);
+        ovlVa = (PUCHAR)MmMapIoSpaceEx(pa, 0x1000UL, PAGE_READWRITE | PAGE_NOCACHE);
+        if (ovlVa == NULL) {
+            continue;
+        }
+        active = READ_REGISTER_ULONG((volatile ULONG *)(ovlVa + 0x2CUL));
+        layerCount = (engine == 0UL) ? 4UL : 2UL;
+
+        for (ULONG l = layerCount; l > 0UL; l--) {
+            ULONG layer = l - 1UL;
+            ULONG regOff = layer * 0x20UL;
+            ULONG ctrl, fmt, flips, bpp, pitch, sz, w, h;
+            ULONGLONG base, len;
+
+            if ((active & (1UL << layer)) == 0) {
+                continue;
+            }
+            ctrl = READ_REGISTER_ULONG((volatile ULONG *)(ovlVa + regOff + 0x30UL));
+            fmt = (ctrl >> 12) & 0xFUL;
+            flips = ctrl & ((1UL << 9) | (1UL << 10));
+            bpp = (fmt == 0UL) ? 2UL : ((fmt == 1UL) ? 3UL : 4UL);
+            pitch = READ_REGISTER_ULONG((volatile ULONG *)(ovlVa + regOff + 0x44UL)) & 0xFFFFUL;
+            sz = READ_REGISTER_ULONG((volatile ULONG *)(ovlVa + regOff + 0x38UL));
+            w = sz & 0x1FFFUL;
+            h = (sz >> 16) & 0x1FFFUL;
+            if (fmt > 3UL || w < 400UL || w > 2560UL || h < 400UL || h > 2560UL ||
+                pitch < w * bpp || pitch > 10240UL) {
+                continue;
+            }
+            base = (ULONGLONG)READ_REGISTER_ULONG((volatile ULONG *)(ovlVa + regOff + 0xF40UL));
+            if (flips == ((1UL << 9) | (1UL << 10))) {
+                ULONGLONG off = (ULONGLONG)(h - 1UL) * pitch + (ULONGLONG)w * bpp - 1ULL;
+                if (base < off) {
+                    continue;
+                }
+                base -= off;
+            }
+            len = (((ULONGLONG)pitch * h) + 4095ULL) & ~4095ULL;
+            if (base < 0x44000000ULL || (base & 4095ULL) != 0 || base + len > 0xC0000000ULL) {
+                continue;
+            }
+            pa.QuadPart = (LONGLONG)base;
+            g_FbVa = (PUCHAR)MmMapIoSpaceEx(pa, (SIZE_T)len, PAGE_READWRITE | PAGE_NOCACHE);
+            if (g_FbVa != NULL) {
+                g_FbLen = (SIZE_T)len;
+                g_FbPitch = pitch;
+                g_FbBpp = bpp;
+                g_FbWidth = w;
+                g_FbHeight = h;
+                MmUnmapIoSpace(ovlVa, 0x1000UL);
+                return;
+            }
+        }
+        MmUnmapIoSpace(ovlVa, 0x1000UL);
+    }
+}
+
+static VOID NvtFbBeacon(_In_ ULONG Slot, _In_ ULONG Rgb)
+{
+    ULONG x0 = 20UL + Slot * 60UL;
+    ULONG y0 = 120UL;
+    ULONG sz = 44UL;
+    UCHAR r = (UCHAR)((Rgb >> 16) & 0xFFUL);
+    UCHAR g = (UCHAR)((Rgb >> 8) & 0xFFUL);
+    UCHAR b = (UCHAR)(Rgb & 0xFFUL);
+
+    NvtFbInit();
+    if (g_FbVa == NULL || x0 + sz > g_FbWidth || y0 + sz > g_FbHeight) {
+        return;
+    }
+    for (ULONG y = y0; y < y0 + sz; y++) {
+        PUCHAR row = g_FbVa + (SIZE_T)y * g_FbPitch;
+        for (ULONG x = x0; x < x0 + sz; x++) {
+            PUCHAR px = row + (SIZE_T)x * g_FbBpp;
+            if (g_FbBpp == 4UL) {
+                px[0] = b; px[1] = g; px[2] = r; px[3] = 0xFF;
+            } else if (g_FbBpp == 3UL) {
+                px[0] = b; px[1] = g; px[2] = r;
+            }
+        }
+    }
+}
+
 #define MT6785_SPI3_PHYS       0x11013000ULL
 #define MT6785_GPIO_PHYS       0x10005000ULL
 #define MT6785_TOP_PHYS        0x10000000ULL
@@ -652,9 +771,12 @@ VOID NvtPollThread(_In_ PVOID StartContext)
     LARGE_INTEGER delay;
     ULONG pktLogs = 0;
     ULONG irqLogs = 0;
+    ULONG hbTicks = 0;
+    ULONG slot3Color = 0x00FFFFUL;
 
     NvtLatchAndFlush(ctx);
     NvtLogHex("WIN_NVT: poll start irq=", NvtIrqLevel(ctx) ? 1ULL : 0ULL, 1);
+    NvtFbBeacon(3UL, slot3Color); /* CYAN: poll thread running */
 
     for (;;) {
         BOOLEAN irqLow;
@@ -701,6 +823,8 @@ VOID NvtPollThread(_In_ PVOID StartContext)
                     if (++pktLogs <= 5UL) {
                         NvtLogPkt("WIN_NVT: pkt#", pktLogs, ok, buf, buf[64]);
                     }
+                    slot3Color = ok ? 0xFFFFFFUL : 0xFF0000UL;
+                    NvtFbBeacon(3UL, slot3Color); /* WHITE=ok, RED=raw */
                     if (ok) {
                         NvtProcessPacket(ctx, buf);
                     }
@@ -724,6 +848,13 @@ VOID NvtPollThread(_In_ PVOID StartContext)
                 NvtReleaseAll(ctx);
                 ctx->HighTicks = 20UL;
             }
+        }
+
+        if ((++hbTicks % 250UL) == 0UL) {
+            NvtFbBeacon(0UL, 0x00FF00UL);
+            NvtFbBeacon(1UL, 0x0088FFUL);
+            NvtFbBeacon(2UL, 0xFFFF00UL);
+            NvtFbBeacon(3UL, slot3Color);
         }
 
         delay.QuadPart = -((LONGLONG)waitMs * 10000LL);
@@ -791,6 +922,12 @@ static VOID NvtCleanupAll(_In_ PNVT_DEVICE_CTX Ctx)
         VhfDelete(Ctx->VhfHandle, TRUE);
         Ctx->VhfHandle = NULL;
     }
+    if (g_FbVa != NULL) {
+        MmUnmapIoSpace(g_FbVa, g_FbLen);
+        g_FbVa = NULL;
+        g_FbLen = 0;
+        g_FbTried = FALSE;
+    }
     NvtUnmapRegion(&Ctx->Spi);
     NvtUnmapRegion(&Ctx->Gpio);
     NvtUnmapRegion(&Ctx->Top);
@@ -809,6 +946,7 @@ NTSTATUS DriverEntry(
     WDF_DRIVER_CONFIG_INIT(&config, NvtTouchDeviceAdd);
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
     NvtLogHex("WIN_NVT: DriverEntry st=0x", (ULONG)status, 8);
+    NvtFbBeacon(0UL, NT_SUCCESS(status) ? 0x00FF00UL : 0xFF00FFUL); /* GREEN: DriverEntry ok */
     return status;
 }
 
@@ -894,10 +1032,12 @@ NTSTATUS NvtTouchPrepareHardware(
     if (ctx->Spi.Va == NULL || ctx->Gpio.Va == NULL || ctx->Top.Va == NULL ||
         ctx->Infra.Va == NULL || ctx->IoCfgRt.Va == NULL || ctx->IoCfgLt.Va == NULL) {
         NvtLog("nvt: missing MMIO region\r\n");
+        NvtFbBeacon(1UL, 0xFF0000UL); /* RED: missing MMIO */
         NvtCleanupAll(ctx);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     NvtLog("nvt: all 6 MMIO regions mapped\r\n");
+    NvtFbBeacon(1UL, 0x0088FFUL); /* BLUE: all 6 MMIO mapped */
 
     NvtHwSpi3Setup(ctx);
 
@@ -916,6 +1056,7 @@ NTSTATUS NvtTouchPrepareHardware(
     status = VhfCreate(&vhfConfig, &ctx->VhfHandle);
     NvtLogHex("WIN_NVT: VhfCreate st=0x", (ULONG)status, 8);
     if (!NT_SUCCESS(status)) {
+        NvtFbBeacon(2UL, 0xFF00FFUL); /* MAGENTA: VhfCreate failed */
         NvtCleanupAll(ctx);
         return status;
     }
@@ -923,9 +1064,11 @@ NTSTATUS NvtTouchPrepareHardware(
     status = VhfStart(ctx->VhfHandle);
     NvtLogHex("WIN_NVT: VhfStart st=0x", (ULONG)status, 8);
     if (!NT_SUCCESS(status)) {
+        NvtFbBeacon(2UL, 0xFF8800UL); /* ORANGE: VhfStart failed */
         NvtCleanupAll(ctx);
         return status;
     }
+    NvtFbBeacon(2UL, 0xFFFF00UL); /* YELLOW: VHF started OK */
 
     KeClearEvent(&ctx->StopEvent);
     status = PsCreateSystemThread(
