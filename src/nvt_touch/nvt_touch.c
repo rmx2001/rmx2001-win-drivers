@@ -680,6 +680,7 @@ NTSTATUS DriverEntry(
 )
 {
     WDF_DRIVER_CONFIG config;
+    NTSTATUS status;
     WDF_DRIVER_CONFIG_INIT(&config, NvtTouchDeviceAdd);
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
     NvtLog(NT_SUCCESS(status) ? "nvt: DriverEntry ok\r\n" : "nvt: DriverEntry fail\r\n");
