@@ -1,0 +1,56 @@
+name: Build RMX2001 Windows ARM64 Drivers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-arm64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate MSVC ARM64 & WDK
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          echo "VS_PATH=$vs" >> $env:GITHUB_ENV
+          $wdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          Get-ChildItem "$wdkRoot\Include" -ErrorAction SilentlyContinue | Select-Object Name
+          echo "WDK_ROOT=$wdkRoot" >> $env:GITHUB_ENV
+
+      - name: Install Windows Driver Kit (ARM64) if missing
+        shell: pwsh
+        run: |
+          $km = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\km\ntddk.h" -ErrorAction SilentlyContinue
+          if (-not $km) {
+            Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2286137" -OutFile wdksetup.exe
+            Start-Process -Wait -FilePath .\wdksetup.exe -ArgumentList "/features + /quiet /norestart"
+          }
+          $ver = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" -Directory | Where-Object { Test-Path "$($_.FullName)\km\ntddk.h" } | Sort-Object Name -Descending | Select-Object -First 1).Name
+          echo "WDK_VER=$ver" >> $env:GITHUB_ENV
+          Write-Host "Using WDK $ver"
+
+      - name: Compile nvt_touch.sys (ARM64 KMDF)
+        shell: cmd
+        run: |
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvarsamd64_arm64.bat"
+          mkdir out\arm64\nvt_touch
+          cl /nologo /c /kernel /Zp8 /W4 /O2 /D_ARM64_ /DARM64 /D_WIN64 ^
+            /I"%WDK_ROOT%\Include\%WDK_VER%\km" ^
+            /I"%WDK_ROOT%\Include\%WDK_VER%\shared" ^
+            /I"%WDK_ROOT%\Include\wdf\kmdf\1.31" ^
+            /Foout\arm64\nvt_touch\nvt_touch.obj src\nvt_touch\nvt_touch.c
+          link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB /MACHINE:ARM64 ^
+            /LIBPATH:"%WDK_ROOT%\Lib\%WDK_VER%\km\arm64" ^
+            /LIBPATH:"%WDK_ROOT%\Lib\wdf\kmdf\arm64\1.31" ^
+            /OUT:out\arm64\nvt_touch\nvt_touch.sys ^
+            out\arm64\nvt_touch\nvt_touch.obj ntoskrnl.lib hal.lib wmilib.lib wdfdriverentry.lib wdfldr.lib
+          copy /Y src\nvt_touch\nvt_touch.inf out\arm64\nvt_touch\
+
+      - name: Upload ARM64 driver artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmx2001-win-drivers-arm64
+          path: out/arm64/
