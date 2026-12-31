@@ -68,11 +68,17 @@ jobs:
           $wdk = $env:WDK_ROOT
           $ver = $env:WDK_VER
           $inf2cat = Get-ChildItem "$wdk\bin" -Recurse -Filter "Inf2Cat.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          $infverif = Get-ChildItem "$wdk\Tools" -Recurse -Filter "infverif.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           $signtool = Get-ChildItem "$wdk\bin\$ver\x64\signtool.exe","$wdk\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (-not $inf2cat) { throw "Inf2Cat.exe not found in $wdk" }
           if (-not $signtool) { throw "signtool.exe not found in $wdk" }
           Write-Host "Inf2Cat: $inf2cat"
+          Write-Host "InfVerif: $infverif"
           Write-Host "SignTool: $signtool"
+          if ($infverif) {
+            & $infverif /v /w (Join-Path $drv "nvt_touch.inf")
+            Write-Host "InfVerif exit: $LASTEXITCODE"
+          }
 
           $osList = "10_VB_ARM64,10_NI_ARM64,10_GE_ARM64"
           & $inf2cat /driver:"$drv" /os:$osList /verbose
