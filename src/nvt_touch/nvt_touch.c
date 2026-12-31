@@ -13,7 +13,6 @@
  *   - Uses EVENT_BUF (0x22D00) nopage reads after initial latch & flush.
  */
 #include <ntddk.h>
-#include <ntstrsafe.h>
 #include <wdf.h>
 #include <hidport.h>
 #include <vhf.h>
@@ -270,15 +269,50 @@ static VOID NvtLog(_In_z_ PCSTR Msg)
     }
 }
 
-static VOID NvtLogFmt(_In_z_ _Printf_format_string_ PCSTR Fmt, ...)
+static VOID NvtAppendHex(_Inout_updates_(Cap) CHAR *Dst, _In_ ULONG Cap, _Inout_ ULONG *Pos, _In_ ULONGLONG Val, _In_ ULONG Nibbles)
 {
-    CHAR buf[192];
-    va_list args;
-    va_start(args, Fmt);
-    if (NT_SUCCESS(RtlStringCbVPrintfA(buf, sizeof(buf), Fmt, args))) {
-        NvtLog(buf);
+    static const CHAR Hex[] = "0123456789abcdef";
+    for (ULONG i = 0; i < Nibbles && (*Pos + 1UL) < Cap; i++) {
+        ULONG shift = (Nibbles - 1UL - i) * 4UL;
+        Dst[(*Pos)++] = Hex[(Val >> shift) & 0xFULL];
     }
-    va_end(args);
+    Dst[*Pos] = '\0';
+}
+
+static VOID NvtAppendStr(_Inout_updates_(Cap) CHAR *Dst, _In_ ULONG Cap, _Inout_ ULONG *Pos, _In_z_ PCSTR Src)
+{
+    while (*Src != '\0' && (*Pos + 1UL) < Cap) {
+        Dst[(*Pos)++] = *Src++;
+    }
+    Dst[*Pos] = '\0';
+}
+
+static VOID NvtLogHex(_In_z_ PCSTR Prefix, _In_ ULONGLONG Val, _In_ ULONG Nibbles)
+{
+    CHAR buf[128];
+    ULONG pos = 0;
+    buf[0] = '\0';
+    NvtAppendStr(buf, sizeof(buf), &pos, Prefix);
+    NvtAppendHex(buf, sizeof(buf), &pos, Val, Nibbles);
+    NvtAppendStr(buf, sizeof(buf), &pos, "\r\n");
+    NvtLog(buf);
+}
+
+static VOID NvtLogPkt(_In_z_ PCSTR Prefix, _In_ ULONG Idx, _In_ BOOLEAN Ok, _In_reads_(6) const UCHAR *B, _In_ UCHAR B64)
+{
+    CHAR buf[160];
+    ULONG pos = 0;
+    buf[0] = '\0';
+    NvtAppendStr(buf, sizeof(buf), &pos, Prefix);
+    NvtAppendHex(buf, sizeof(buf), &pos, Idx, 2);
+    NvtAppendStr(buf, sizeof(buf), &pos, Ok ? " ok " : " bad ");
+    for (ULONG i = 0; i < 6UL; i++) {
+        NvtAppendHex(buf, sizeof(buf), &pos, B[i], 2);
+    }
+    NvtAppendStr(buf, sizeof(buf), &pos, " b64=");
+    NvtAppendHex(buf, sizeof(buf), &pos, B64, 2);
+    NvtAppendStr(buf, sizeof(buf), &pos, "\r\n");
+    NvtLog(buf);
 }
 
 DRIVER_INITIALIZE DriverEntry;
@@ -620,7 +654,7 @@ VOID NvtPollThread(_In_ PVOID StartContext)
     ULONG irqLogs = 0;
 
     NvtLatchAndFlush(ctx);
-    NvtLogFmt("WIN_NVT: poll start irq=%u\r\n", NvtIrqLevel(ctx) ? 1UL : 0UL);
+    NvtLogHex("WIN_NVT: poll start irq=", NvtIrqLevel(ctx) ? 1ULL : 0ULL, 1);
 
     for (;;) {
         BOOLEAN irqLow;
@@ -665,16 +699,13 @@ VOID NvtPollThread(_In_ PVOID StartContext)
                 if (!NvtIsAllFf(buf) && !NvtIsFwInfoEcho(buf)) {
                     BOOLEAN ok = NvtChecksumOk(buf);
                     if (++pktLogs <= 5UL) {
-                        NvtLogFmt("WIN_NVT: pkt#%lu cs=%u %02x%02x%02x%02x%02x%02x b64=%02x\r\n",
-                            pktLogs, ok ? 1UL : 0UL,
-                            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[64]);
+                        NvtLogPkt("WIN_NVT: pkt#", pktLogs, ok, buf, buf[64]);
                     }
                     if (ok) {
                         NvtProcessPacket(ctx, buf);
                     }
                 } else if (++irqLogs <= 5UL) {
-                    NvtLogFmt("WIN_NVT: raw#%lu %02x%02x%02x%02x%02x%02x\r\n",
-                        irqLogs, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]);
+                    NvtLogPkt("WIN_NVT: raw#", irqLogs, FALSE, buf, buf[64]);
                 }
             }
 
@@ -777,7 +808,7 @@ NTSTATUS DriverEntry(
     NTSTATUS status;
     WDF_DRIVER_CONFIG_INIT(&config, NvtTouchDeviceAdd);
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
-    NvtLogFmt("WIN_NVT: DriverEntry st=0x%08lx\r\n", (ULONG)status);
+    NvtLogHex("WIN_NVT: DriverEntry st=0x", (ULONG)status, 8);
     return status;
 }
 
@@ -827,7 +858,7 @@ NTSTATUS NvtTouchPrepareHardware(
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
-    NvtLogFmt("WIN_NVT: PrepareHw count=%lu\r\n", count);
+    NvtLogHex("WIN_NVT: PrepareHw count=", count, 2);
 
     for (ULONG i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
@@ -836,7 +867,8 @@ NTSTATUS NvtTouchPrepareHardware(
         }
         ULONGLONG base = (ULONGLONG)d->u.Memory.Start.QuadPart;
         SIZE_T len = (SIZE_T)d->u.Memory.Length;
-        NvtLogFmt("WIN_NVT: mem pa=0x%I64x len=0x%Ix\r\n", base, len);
+        NvtLogHex("WIN_NVT: mem pa=0x", base, 8);
+        UNREFERENCED_PARAMETER(len);
 
         if (base == MT6785_SPI3_PHYS) {
             status = NvtMapRegion(&ctx->Spi, d->u.Memory.Start, len);
@@ -882,14 +914,14 @@ NTSTATUS NvtTouchPrepareHardware(
     vhfConfig.EvtVhfAsyncOperationGetFeature = NvtVhfGetFeature;
 
     status = VhfCreate(&vhfConfig, &ctx->VhfHandle);
-    NvtLogFmt("WIN_NVT: VhfCreate st=0x%08lx\r\n", (ULONG)status);
+    NvtLogHex("WIN_NVT: VhfCreate st=0x", (ULONG)status, 8);
     if (!NT_SUCCESS(status)) {
         NvtCleanupAll(ctx);
         return status;
     }
 
     status = VhfStart(ctx->VhfHandle);
-    NvtLogFmt("WIN_NVT: VhfStart st=0x%08lx\r\n", (ULONG)status);
+    NvtLogHex("WIN_NVT: VhfStart st=0x", (ULONG)status, 8);
     if (!NT_SUCCESS(status)) {
         NvtCleanupAll(ctx);
         return status;
