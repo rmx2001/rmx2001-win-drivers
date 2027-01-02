@@ -7,7 +7,7 @@ Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %ManufacturerName%
 CatalogFile = nvt_touch.cat
-DriverVer   = 12/31/2026,1.6.0.0
+DriverVer   = 01/02/2027,1.7.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -41,6 +41,12 @@ HKR,,"LowerFilters",0x00010008,"vhf"
 AddService = nvt_touch,0x00000002,NvtTouch_Service
 Include    = hidvhf.inf
 Needs      = vhfservice.NT.Services
+
+[NvtTouch_Install.NT.Wdf]
+KmdfService = nvt_touch, NvtTouch_wdfsect
+
+[NvtTouch_wdfsect]
+KmdfLibraryVersion = 1.31
 
 [NvtTouch_Service]
 DisplayName    = %NvtTouch.SVCDESC%
