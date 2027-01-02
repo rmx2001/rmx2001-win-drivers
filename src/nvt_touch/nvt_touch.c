@@ -1,5 +1,5 @@
 /*
- * RMX2001 (MT6785T) Novatek NT36672C SPI3 Multi-Touch HID Driver (KMDF + VHF).
+ * RMX2001 (MT6785T) Novatek NT36672C SPI3 Multi-Touch HID Driver (WDM + VHF).
  *
  * Ported directly from verified RMX2001 hardware bring-up (redwood_nvt.c & NvtTouchDxe.c):
  *   - SPI3 base:     0x11013000 (0x1000)
@@ -13,7 +13,6 @@
  *   - Uses EVENT_BUF (0x22D00) nopage reads after initial latch & flush.
  */
 #include <ntddk.h>
-#include <wdf.h>
 #include <hidport.h>
 #include <vhf.h>
 
@@ -275,6 +274,10 @@ typedef struct _NVT_MMIO_REGION {
 } NVT_MMIO_REGION;
 
 typedef struct _NVT_DEVICE_CTX {
+    PDEVICE_OBJECT Self;
+    PDEVICE_OBJECT Pdo;
+    PDEVICE_OBJECT Lower;
+
     NVT_MMIO_REGION Spi;
     NVT_MMIO_REGION Gpio;
     NVT_MMIO_REGION Top;
@@ -298,8 +301,6 @@ typedef struct _NVT_DEVICE_CTX {
     ULONG      Errors;
     ULONG      HighTicks;
 } NVT_DEVICE_CTX, *PNVT_DEVICE_CTX;
-
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(NVT_DEVICE_CTX, NvtGetContext)
 
 static VOID NvtRamoopsInit(VOID)
 {
@@ -435,9 +436,12 @@ static VOID NvtLogPkt(_In_z_ PCSTR Prefix, _In_ ULONG Idx, _In_ BOOLEAN Ok, _In_
 }
 
 DRIVER_INITIALIZE DriverEntry;
-EVT_WDF_DRIVER_DEVICE_ADD NvtTouchDeviceAdd;
-EVT_WDF_DEVICE_PREPARE_HARDWARE NvtTouchPrepareHardware;
-EVT_WDF_DEVICE_RELEASE_HARDWARE NvtTouchReleaseHardware;
+DRIVER_ADD_DEVICE NvtTouchAddDevice;
+DRIVER_UNLOAD NvtTouchUnload;
+DRIVER_DISPATCH NvtDispatchPassThrough;
+DRIVER_DISPATCH NvtDispatchPnp;
+DRIVER_DISPATCH NvtDispatchPower;
+IO_COMPLETION_ROUTINE NvtSyncCompletion;
 EVT_VHF_ASYNC_OPERATION NvtVhfGetFeature;
 KSTART_ROUTINE NvtPollThread;
 
@@ -936,167 +940,131 @@ static VOID NvtCleanupAll(_In_ PNVT_DEVICE_CTX Ctx)
     NvtUnmapRegion(&Ctx->IoCfgLt);
 }
 
-extern NTSTATUS FxDriverEntry(
-    _In_ PDRIVER_OBJECT DriverObject,
-    _In_ PUNICODE_STRING RegistryPath
-);
-
-__declspec(safebuffers)
-NTSTATUS NvtRawEntry(
-    _In_ PDRIVER_OBJECT DriverObject,
-    _In_ PUNICODE_STRING RegistryPath
+NTSTATUS NvtSyncCompletion(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP Irp,
+    _In_reads_opt_(_Inexpressible_("varies")) PVOID Context
 )
 {
-    NTSTATUS status;
-    NvtLog("WIN_NVT: NvtRawEntry ENTER\r\n");
-    NvtFbBeacon(0UL, 0x00FF00UL); /* GREEN: entered image */
-    if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
-        NvtLogHex("WIN_NVT: RegPathLen=", RegistryPath->Length, 4);
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+    if (Context != NULL) {
+        KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
     }
-    status = FxDriverEntry(DriverObject, RegistryPath);
-    NvtLogHex("WIN_NVT: FxDriverEntry st=0x", (ULONG)status, 8);
-    if (!NT_SUCCESS(status)) {
-        NvtFbBeacon(1UL, 0xFF0000UL); /* RED: FxDriverEntry failed */
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static NTSTATUS NvtForwardIrpSync(_In_ PNVT_DEVICE_CTX Ctx, _Inout_ PIRP Irp)
+{
+    KEVENT evt;
+    NTSTATUS status;
+
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, NvtSyncCompletion, &evt, TRUE, TRUE, TRUE);
+    status = IoCallDriver(Ctx->Lower, Irp);
+    if (status == STATUS_PENDING) {
+        (VOID)KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
+        status = Irp->IoStatus.Status;
     }
     return status;
 }
 
-NTSTATUS DriverEntry(
-    _In_ PDRIVER_OBJECT DriverObject,
-    _In_ PUNICODE_STRING RegistryPath
+static NTSTATUS NvtStartHardware(
+    _In_ PNVT_DEVICE_CTX Ctx,
+    _In_opt_ PCM_RESOURCE_LIST ResourcesTranslated
 )
 {
-    WDF_DRIVER_CONFIG config;
-    NTSTATUS status;
-    NvtLog("WIN_NVT: DriverEntry ENTER\r\n");
-    WDF_DRIVER_CONFIG_INIT(&config, NvtTouchDeviceAdd);
-    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
-    NvtLogHex("WIN_NVT: DriverEntry st=0x", (ULONG)status, 8);
-    NvtFbBeacon(0UL, NT_SUCCESS(status) ? 0x00FF00UL : 0xFF00FFUL); /* GREEN: DriverEntry ok */
-    return status;
-}
-
-NTSTATUS NvtTouchDeviceAdd(
-    _In_ WDFDRIVER Driver,
-    _Inout_ PWDFDEVICE_INIT DeviceInit
-)
-{
-    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
-    WDF_OBJECT_ATTRIBUTES attrs;
-    WDFDEVICE device;
-    PNVT_DEVICE_CTX ctx;
-    NTSTATUS status;
-
-    UNREFERENCED_PARAMETER(Driver);
-
-    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
-    pnp.EvtDevicePrepareHardware = NvtTouchPrepareHardware;
-    pnp.EvtDeviceReleaseHardware = NvtTouchReleaseHardware;
-    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
-
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, NVT_DEVICE_CTX);
-    status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    ctx = NvtGetContext(device);
-    RtlZeroMemory(ctx, sizeof(*ctx));
-    KeInitializeSpinLock(&ctx->SpiLock);
-    KeInitializeEvent(&ctx->StopEvent, NotificationEvent, FALSE);
-
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS NvtTouchPrepareHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesRaw,
-    _In_ WDFCMRESLIST ResourcesTranslated
-)
-{
-    PNVT_DEVICE_CTX ctx = NvtGetContext(Device);
-    ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
     VHF_CONFIG vhfConfig;
     HANDLE threadHandle = NULL;
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(ResourcesRaw);
+    if (ResourcesTranslated == NULL) {
+        NvtLog("WIN_NVT: StartHw NULL resources\r\n");
+        NvtFbBeacon(1UL, 0xFF0000UL); /* RED: missing resources */
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
 
-    NvtLogHex("WIN_NVT: PrepareHw count=", count, 2);
+    NvtLogHex("WIN_NVT: StartHw lists=", ResourcesTranslated->Count, 2);
 
-    for (ULONG i = 0; i < count; i++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (d->Type != CmResourceTypeMemory) {
-            continue;
-        }
-        ULONGLONG base = (ULONGLONG)d->u.Memory.Start.QuadPart;
-        SIZE_T len = (SIZE_T)d->u.Memory.Length;
-        NvtLogHex("WIN_NVT: mem pa=0x", base, 8);
-        UNREFERENCED_PARAMETER(len);
+    for (ULONG l = 0; l < ResourcesTranslated->Count; l++) {
+        PCM_FULL_RESOURCE_DESCRIPTOR full = &ResourcesTranslated->List[l];
+        ULONG count = full->PartialResourceList.Count;
+        NvtLogHex("WIN_NVT: StartHw count=", count, 2);
 
-        if (base == MT6785_SPI3_PHYS) {
-            status = NvtMapRegion(&ctx->Spi, d->u.Memory.Start, len);
-        } else if (base == MT6785_GPIO_PHYS) {
-            status = NvtMapRegion(&ctx->Gpio, d->u.Memory.Start, len);
-        } else if (base == MT6785_TOP_PHYS) {
-            status = NvtMapRegion(&ctx->Top, d->u.Memory.Start, len);
-        } else if (base == MT6785_INFRA_PHYS) {
-            status = NvtMapRegion(&ctx->Infra, d->u.Memory.Start, len);
-        } else if (base == MT6785_IOCFG_RT_PHYS) {
-            status = NvtMapRegion(&ctx->IoCfgRt, d->u.Memory.Start, len);
-        } else if (base == MT6785_IOCFG_LT_PHYS) {
-            status = NvtMapRegion(&ctx->IoCfgLt, d->u.Memory.Start, len);
-        } else {
-            status = STATUS_SUCCESS;
-        }
-        if (!NT_SUCCESS(status)) {
-            NvtCleanupAll(ctx);
-            return status;
+        for (ULONG i = 0; i < count; i++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &full->PartialResourceList.PartialDescriptors[i];
+            if (d->Type != CmResourceTypeMemory) {
+                continue;
+            }
+            ULONGLONG base = (ULONGLONG)d->u.Memory.Start.QuadPart;
+            SIZE_T len = (SIZE_T)d->u.Memory.Length;
+            NvtLogHex("WIN_NVT: mem pa=0x", base, 8);
+
+            if (base == MT6785_SPI3_PHYS) {
+                status = NvtMapRegion(&Ctx->Spi, d->u.Memory.Start, len);
+            } else if (base == MT6785_GPIO_PHYS) {
+                status = NvtMapRegion(&Ctx->Gpio, d->u.Memory.Start, len);
+            } else if (base == MT6785_TOP_PHYS) {
+                status = NvtMapRegion(&Ctx->Top, d->u.Memory.Start, len);
+            } else if (base == MT6785_INFRA_PHYS) {
+                status = NvtMapRegion(&Ctx->Infra, d->u.Memory.Start, len);
+            } else if (base == MT6785_IOCFG_RT_PHYS) {
+                status = NvtMapRegion(&Ctx->IoCfgRt, d->u.Memory.Start, len);
+            } else if (base == MT6785_IOCFG_LT_PHYS) {
+                status = NvtMapRegion(&Ctx->IoCfgLt, d->u.Memory.Start, len);
+            } else {
+                status = STATUS_SUCCESS;
+            }
+            if (!NT_SUCCESS(status)) {
+                NvtCleanupAll(Ctx);
+                return status;
+            }
         }
     }
 
-    if (ctx->Spi.Va == NULL || ctx->Gpio.Va == NULL || ctx->Top.Va == NULL ||
-        ctx->Infra.Va == NULL || ctx->IoCfgRt.Va == NULL || ctx->IoCfgLt.Va == NULL) {
+    if (Ctx->Spi.Va == NULL || Ctx->Gpio.Va == NULL || Ctx->Top.Va == NULL ||
+        Ctx->Infra.Va == NULL || Ctx->IoCfgRt.Va == NULL || Ctx->IoCfgLt.Va == NULL) {
         NvtLog("nvt: missing MMIO region\r\n");
         NvtFbBeacon(1UL, 0xFF0000UL); /* RED: missing MMIO */
-        NvtCleanupAll(ctx);
+        NvtCleanupAll(Ctx);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     NvtLog("nvt: all 6 MMIO regions mapped\r\n");
     NvtFbBeacon(1UL, 0x0088FFUL); /* BLUE: all 6 MMIO mapped */
 
-    NvtHwSpi3Setup(ctx);
+    NvtHwSpi3Setup(Ctx);
 
     VHF_CONFIG_INIT(
         &vhfConfig,
-        WdfDeviceWdmGetDeviceObject(Device),
+        Ctx->Self,
         (USHORT)sizeof(g_NvtHidReportDesc),
         g_NvtHidReportDesc
     );
     vhfConfig.VendorID = NVT_VENDOR_ID;
     vhfConfig.ProductID = NVT_PRODUCT_ID;
     vhfConfig.VersionNumber = NVT_VERSION_NUMBER;
-    vhfConfig.VhfClientContext = ctx;
+    vhfConfig.VhfClientContext = Ctx;
     vhfConfig.EvtVhfAsyncOperationGetFeature = NvtVhfGetFeature;
 
-    status = VhfCreate(&vhfConfig, &ctx->VhfHandle);
+    status = VhfCreate(&vhfConfig, &Ctx->VhfHandle);
     NvtLogHex("WIN_NVT: VhfCreate st=0x", (ULONG)status, 8);
     if (!NT_SUCCESS(status)) {
         NvtFbBeacon(2UL, 0xFF00FFUL); /* MAGENTA: VhfCreate failed */
-        NvtCleanupAll(ctx);
+        NvtCleanupAll(Ctx);
         return status;
     }
 
-    status = VhfStart(ctx->VhfHandle);
+    status = VhfStart(Ctx->VhfHandle);
     NvtLogHex("WIN_NVT: VhfStart st=0x", (ULONG)status, 8);
     if (!NT_SUCCESS(status)) {
         NvtFbBeacon(2UL, 0xFF8800UL); /* ORANGE: VhfStart failed */
-        NvtCleanupAll(ctx);
+        NvtCleanupAll(Ctx);
         return status;
     }
     NvtFbBeacon(2UL, 0xFFFF00UL); /* YELLOW: VHF started OK */
 
-    KeClearEvent(&ctx->StopEvent);
+    KeClearEvent(&Ctx->StopEvent);
     status = PsCreateSystemThread(
         &threadHandle,
         THREAD_ALL_ACCESS,
@@ -1104,10 +1072,10 @@ NTSTATUS NvtTouchPrepareHardware(
         NULL,
         NULL,
         NvtPollThread,
-        ctx
+        Ctx
     );
     if (!NT_SUCCESS(status)) {
-        NvtCleanupAll(ctx);
+        NvtCleanupAll(Ctx);
         return status;
     }
 
@@ -1116,26 +1084,161 @@ NTSTATUS NvtTouchPrepareHardware(
         THREAD_ALL_ACCESS,
         *PsThreadType,
         KernelMode,
-        (PVOID *)&ctx->PollThread,
+        (PVOID *)&Ctx->PollThread,
         NULL
     );
     ZwClose(threadHandle);
     if (!NT_SUCCESS(status)) {
-        ctx->PollThread = NULL;
-        KeSetEvent(&ctx->StopEvent, IO_NO_INCREMENT, FALSE);
-        NvtCleanupAll(ctx);
+        Ctx->PollThread = NULL;
+        KeSetEvent(&Ctx->StopEvent, IO_NO_INCREMENT, FALSE);
+        NvtCleanupAll(Ctx);
         return status;
     }
-    ctx->ThreadRunning = TRUE;
+    Ctx->ThreadRunning = TRUE;
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NvtTouchReleaseHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesTranslated
+NTSTATUS NvtDispatchPassThrough(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Inout_ PIRP Irp
 )
 {
-    UNREFERENCED_PARAMETER(ResourcesTranslated);
-    NvtCleanupAll(NvtGetContext(Device));
+    PNVT_DEVICE_CTX ctx = (PNVT_DEVICE_CTX)DeviceObject->DeviceExtension;
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(ctx->Lower, Irp);
+}
+
+NTSTATUS NvtDispatchPower(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Inout_ PIRP Irp
+)
+{
+    PNVT_DEVICE_CTX ctx = (PNVT_DEVICE_CTX)DeviceObject->DeviceExtension;
+    PoStartNextPowerIrp(Irp);
+    IoSkipCurrentIrpStackLocation(Irp);
+    return PoCallDriver(ctx->Lower, Irp);
+}
+
+NTSTATUS NvtDispatchPnp(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Inout_ PIRP Irp
+)
+{
+    PNVT_DEVICE_CTX ctx = (PNVT_DEVICE_CTX)DeviceObject->DeviceExtension;
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS status;
+
+    switch (stack->MinorFunction) {
+    case IRP_MN_START_DEVICE:
+        status = NvtForwardIrpSync(ctx, Irp);
+        if (NT_SUCCESS(status)) {
+            status = NvtStartHardware(ctx, stack->Parameters.StartDevice.AllocatedResourcesTranslated);
+        }
+        Irp->IoStatus.Status = status;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return status;
+
+    case IRP_MN_QUERY_REMOVE_DEVICE:
+    case IRP_MN_QUERY_STOP_DEVICE:
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(ctx->Lower, Irp);
+
+    case IRP_MN_CANCEL_REMOVE_DEVICE:
+    case IRP_MN_CANCEL_STOP_DEVICE:
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        status = NvtForwardIrpSync(ctx, Irp);
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return status;
+
+    case IRP_MN_STOP_DEVICE:
+    case IRP_MN_SURPRISE_REMOVAL:
+        NvtCleanupAll(ctx);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(ctx->Lower, Irp);
+
+    case IRP_MN_REMOVE_DEVICE:
+        NvtCleanupAll(ctx);
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        IoSkipCurrentIrpStackLocation(Irp);
+        status = IoCallDriver(ctx->Lower, Irp);
+        IoDetachDevice(ctx->Lower);
+        IoDeleteDevice(DeviceObject);
+        return status;
+
+    default:
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(ctx->Lower, Irp);
+    }
+}
+
+NTSTATUS NvtTouchAddDevice(
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject
+)
+{
+    PDEVICE_OBJECT fdo = NULL;
+    PNVT_DEVICE_CTX ctx;
+    NTSTATUS status;
+
+    NvtLog("WIN_NVT: AddDevice ENTER\r\n");
+    status = IoCreateDevice(
+        DriverObject,
+        sizeof(NVT_DEVICE_CTX),
+        NULL,
+        FILE_DEVICE_UNKNOWN,
+        FILE_DEVICE_SECURE_OPEN,
+        FALSE,
+        &fdo
+    );
+    if (!NT_SUCCESS(status)) {
+        NvtLogHex("WIN_NVT: IoCreateDevice st=0x", (ULONG)status, 8);
+        return status;
+    }
+
+    ctx = (PNVT_DEVICE_CTX)fdo->DeviceExtension;
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->Self = fdo;
+    ctx->Pdo = PhysicalDeviceObject;
+    KeInitializeSpinLock(&ctx->SpiLock);
+    KeInitializeEvent(&ctx->StopEvent, NotificationEvent, FALSE);
+
+    ctx->Lower = IoAttachDeviceToDeviceStack(fdo, PhysicalDeviceObject);
+    if (ctx->Lower == NULL) {
+        IoDeleteDevice(fdo);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+
+    fdo->Flags |= (ctx->Lower->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE));
+    fdo->Flags &= ~DO_DEVICE_INITIALIZING;
+    NvtLog("WIN_NVT: AddDevice OK\r\n");
+    return STATUS_SUCCESS;
+}
+
+VOID NvtTouchUnload(_In_ PDRIVER_OBJECT DriverObject)
+{
+    UNREFERENCED_PARAMETER(DriverObject);
+    NvtLog("WIN_NVT: Unload\r\n");
+}
+
+NTSTATUS DriverEntry(
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ PUNICODE_STRING RegistryPath
+)
+{
+    UNREFERENCED_PARAMETER(RegistryPath);
+    NvtLog("WIN_NVT: WDM DriverEntry v2.0 ENTER\r\n");
+    NvtFbBeacon(0UL, 0x00FF00UL); /* GREEN: DriverEntry entered */
+
+    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) {
+        DriverObject->MajorFunction[i] = NvtDispatchPassThrough;
+    }
+    DriverObject->MajorFunction[IRP_MJ_PNP] = NvtDispatchPnp;
+    DriverObject->MajorFunction[IRP_MJ_POWER] = NvtDispatchPower;
+    DriverObject->DriverExtension->AddDevice = NvtTouchAddDevice;
+    DriverObject->DriverUnload = NvtTouchUnload;
+
+    NvtLog("WIN_NVT: WDM DriverEntry v2.0 OK\r\n");
     return STATUS_SUCCESS;
 }
