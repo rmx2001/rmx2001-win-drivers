@@ -48,7 +48,7 @@ jobs:
             /LIBPATH:"%KM_LIBS%" ^
             /OUT:out\arm64\nvt_touch\nvt_touch.sys ^
             out\arm64\nvt_touch\nvt_touch.obj ^
-            ntoskrnl.lib hal.lib wmilib.lib BufferOverflowFastFailK.lib vhfkm.lib %EXTRA_LIBS%
+            ntoskrnl.lib hal.lib wmilib.lib BufferOverflowFastFailK.lib hidclass.lib %EXTRA_LIBS%
           if errorlevel 1 (
             echo === Searching WDK km\arm64 libs for missing symbols ===
             for %%L in ("%KM_LIBS%\*.lib") do (

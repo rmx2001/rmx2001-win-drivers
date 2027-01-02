@@ -1,5 +1,8 @@
 /*
- * RMX2001 (MT6785T) Novatek NT36672C SPI3 Multi-Touch HID Driver (WDM + VHF).
+ * RMX2001 (MT6785T) Novatek NT36672C SPI3 Multi-Touch Driver (WDM HID Minidriver).
+ *
+ * Direct hidclass.sys minidriver (no VHF / no MsHidKmdf / no KMDF dependency).
+ * Works identically on full Windows 11 ARM64 and stripped WinPE (boot.wim).
  *
  * Ported directly from verified RMX2001 hardware bring-up (redwood_nvt.c & NvtTouchDxe.c):
  *   - SPI3 base:     0x11013000 (0x1000)
@@ -14,7 +17,6 @@
  */
 #include <ntddk.h>
 #include <hidport.h>
-#include <vhf.h>
 
 #define RAMOOPS_CONSOLE_PHYS   0x4D09F000ULL
 #define RAMOOPS_CONSOLE_SIZE   0x00040000UL
@@ -254,6 +256,15 @@ static UCHAR g_NvtHidReportDesc[] = {
     0xC0                          /* End Collection */
 };
 
+static HID_DESCRIPTOR g_NvtHidDescriptor = {
+    sizeof(HID_DESCRIPTOR),
+    HID_HID_DESCRIPTOR_TYPE,
+    0x0111, /* bcdHID 1.11 */
+    0x00,   /* bCountry */
+    0x01,   /* bNumDescriptors */
+    { { HID_REPORT_DESCRIPTOR_TYPE, (USHORT)sizeof(g_NvtHidReportDesc) } }
+};
+
 #pragma pack(push, 1)
 typedef struct _NVT_HID_CONTACT {
     UCHAR  FlagsId; /* bit0=Tip, bit1=InRange, bits2..7=ContactId */
@@ -274,8 +285,7 @@ typedef struct _NVT_MMIO_REGION {
 } NVT_MMIO_REGION;
 
 typedef struct _NVT_DEVICE_CTX {
-    PDEVICE_OBJECT Self;
-    PDEVICE_OBJECT Pdo;
+    PDEVICE_OBJECT Fdo;
     PDEVICE_OBJECT Lower;
 
     NVT_MMIO_REGION Spi;
@@ -286,7 +296,12 @@ typedef struct _NVT_DEVICE_CTX {
     NVT_MMIO_REGION IoCfgLt;
 
     KSPIN_LOCK SpiLock;
-    VHFHANDLE  VhfHandle;
+
+    KSPIN_LOCK ReadQueueLock;
+    LIST_ENTRY ReadQueue;
+    BOOLEAN    HasPendingReport;
+    NVT_HID_TOUCH_REPORT PendingReport;
+    ULONG      HidReportsSent;
 
     PKTHREAD   PollThread;
     KEVENT     StopEvent;
@@ -301,6 +316,16 @@ typedef struct _NVT_DEVICE_CTX {
     ULONG      Errors;
     ULONG      HighTicks;
 } NVT_DEVICE_CTX, *PNVT_DEVICE_CTX;
+
+static __forceinline PNVT_DEVICE_CTX NvtCtx(_In_ PDEVICE_OBJECT Fdo)
+{
+    return (PNVT_DEVICE_CTX)((PHID_DEVICE_EXTENSION)Fdo->DeviceExtension)->MiniDeviceExtension;
+}
+
+static __forceinline PDEVICE_OBJECT NvtLower(_In_ PDEVICE_OBJECT Fdo)
+{
+    return ((PHID_DEVICE_EXTENSION)Fdo->DeviceExtension)->NextDeviceObject;
+}
 
 static VOID NvtRamoopsInit(VOID)
 {
@@ -436,13 +461,15 @@ static VOID NvtLogPkt(_In_z_ PCSTR Prefix, _In_ ULONG Idx, _In_ BOOLEAN Ok, _In_
 }
 
 DRIVER_INITIALIZE DriverEntry;
-DRIVER_ADD_DEVICE NvtTouchAddDevice;
-DRIVER_UNLOAD NvtTouchUnload;
-DRIVER_DISPATCH NvtDispatchPassThrough;
-DRIVER_DISPATCH NvtDispatchPnp;
-DRIVER_DISPATCH NvtDispatchPower;
+DRIVER_ADD_DEVICE NvtHidAddDevice;
+DRIVER_UNLOAD NvtHidUnload;
+DRIVER_DISPATCH NvtHidCreateClose;
+DRIVER_DISPATCH NvtHidInternalIoctl;
+DRIVER_DISPATCH NvtHidSystemControl;
+DRIVER_DISPATCH NvtHidPnp;
+DRIVER_DISPATCH NvtHidPower;
+DRIVER_CANCEL NvtCancelReadIrp;
 IO_COMPLETION_ROUTINE NvtSyncCompletion;
-EVT_VHF_ASYNC_OPERATION NvtVhfGetFeature;
 KSTART_ROUTINE NvtPollThread;
 
 static __forceinline ULONG NvtRd(_In_ PUCHAR Base, _In_ ULONG Offset)
@@ -649,14 +676,89 @@ static BOOLEAN NvtChecksumOk(_In_reads_(NVT_REPORT_LEN) const UCHAR *B)
 
 static VOID NvtSubmitHidReport(_In_ PNVT_DEVICE_CTX Ctx, _In_ PNVT_HID_TOUCH_REPORT Report)
 {
-    HID_XFER_PACKET packet;
-    if (Ctx->VhfHandle == NULL) {
-        return;
+    KIRQL oldIrql;
+    PIRP irpToComplete = NULL;
+
+    KeAcquireSpinLock(&Ctx->ReadQueueLock, &oldIrql);
+    while (!IsListEmpty(&Ctx->ReadQueue)) {
+        PLIST_ENTRY entry = RemoveHeadList(&Ctx->ReadQueue);
+        PIRP irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+        if (IoSetCancelRoutine(irp, NULL) != NULL) {
+            irpToComplete = irp;
+            break;
+        }
+        /* Already cancelled; cancel routine will complete it after dropping lock. */
+        InitializeListHead(entry);
     }
-    packet.reportBuffer = (PUCHAR)Report;
-    packet.reportBufferLen = sizeof(*Report);
-    packet.reportId = NVT_REPORT_ID_TOUCH;
-    (VOID)VhfReadReportSubmit(Ctx->VhfHandle, &packet);
+    if (irpToComplete == NULL) {
+        Ctx->PendingReport = *Report;
+        Ctx->HasPendingReport = TRUE;
+    }
+    KeReleaseSpinLock(&Ctx->ReadQueueLock, oldIrql);
+
+    if (irpToComplete != NULL) {
+        PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irpToComplete);
+        ULONG outLen = stack->Parameters.DeviceIoControl.OutputBufferLength;
+        if (irpToComplete->UserBuffer != NULL && outLen >= sizeof(*Report)) {
+            RtlCopyMemory(irpToComplete->UserBuffer, Report, sizeof(*Report));
+            irpToComplete->IoStatus.Information = sizeof(*Report);
+            irpToComplete->IoStatus.Status = STATUS_SUCCESS;
+            if (Ctx->HidReportsSent < 3UL) {
+                Ctx->HidReportsSent++;
+                NvtLogHex("WIN_NVT: hid rep#", Ctx->HidReportsSent, 2);
+            }
+        } else {
+            irpToComplete->IoStatus.Information = 0;
+            irpToComplete->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
+        }
+        IoCompleteRequest(irpToComplete, IO_NO_INCREMENT);
+    }
+}
+
+VOID NvtCancelReadIrp(_Inout_ PDEVICE_OBJECT DeviceObject, _Inout_ _IRQL_uses_cancel_ PIRP Irp)
+{
+    PNVT_DEVICE_CTX ctx = NvtCtx(DeviceObject);
+    KIRQL oldIrql;
+
+    IoReleaseCancelSpinLock(Irp->CancelIrql);
+    KeAcquireSpinLock(&ctx->ReadQueueLock, &oldIrql);
+    if (!IsListEmpty(&Irp->Tail.Overlay.ListEntry)) {
+        RemoveEntryList(&Irp->Tail.Overlay.ListEntry);
+        InitializeListHead(&Irp->Tail.Overlay.ListEntry);
+    }
+    KeReleaseSpinLock(&ctx->ReadQueueLock, oldIrql);
+
+    Irp->IoStatus.Information = 0;
+    Irp->IoStatus.Status = STATUS_CANCELLED;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+}
+
+static VOID NvtDrainReadQueue(_In_ PNVT_DEVICE_CTX Ctx, _In_ NTSTATUS Status)
+{
+    LIST_ENTRY done;
+    KIRQL oldIrql;
+
+    InitializeListHead(&done);
+    KeAcquireSpinLock(&Ctx->ReadQueueLock, &oldIrql);
+    while (!IsListEmpty(&Ctx->ReadQueue)) {
+        PLIST_ENTRY entry = RemoveHeadList(&Ctx->ReadQueue);
+        PIRP irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+        if (IoSetCancelRoutine(irp, NULL) != NULL) {
+            InsertTailList(&done, entry);
+        } else {
+            InitializeListHead(entry);
+        }
+    }
+    Ctx->HasPendingReport = FALSE;
+    KeReleaseSpinLock(&Ctx->ReadQueueLock, oldIrql);
+
+    while (!IsListEmpty(&done)) {
+        PLIST_ENTRY entry = RemoveHeadList(&done);
+        PIRP irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+        irp->IoStatus.Information = 0;
+        irp->IoStatus.Status = Status;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+    }
 }
 
 static VOID NvtReleaseAll(_In_ PNVT_DEVICE_CTX Ctx)
@@ -871,28 +973,6 @@ VOID NvtPollThread(_In_ PVOID StartContext)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-VOID NvtVhfGetFeature(
-    _In_ PVOID VhfClientContext,
-    _In_ VHFOPERATIONHANDLE VhfOperationHandle,
-    _In_opt_ PVOID VhfOperationContext,
-    _In_ PHID_XFER_PACKET HidTransferPacket
-)
-{
-    UNREFERENCED_PARAMETER(VhfClientContext);
-    UNREFERENCED_PARAMETER(VhfOperationContext);
-
-    if (HidTransferPacket->reportId == NVT_REPORT_ID_MAXCNT &&
-        HidTransferPacket->reportBuffer != NULL &&
-        HidTransferPacket->reportBufferLen >= 2UL) {
-        HidTransferPacket->reportBuffer[0] = NVT_REPORT_ID_MAXCNT;
-        HidTransferPacket->reportBuffer[1] = (UCHAR)NVT_MAX_FINGERS;
-        VhfAsyncOperationComplete(VhfOperationHandle, STATUS_SUCCESS);
-        return;
-    }
-
-    VhfAsyncOperationComplete(VhfOperationHandle, STATUS_NOT_SUPPORTED);
-}
-
 static VOID NvtUnmapRegion(_Inout_ NVT_MMIO_REGION *R)
 {
     if (R->Va != NULL) {
@@ -922,10 +1002,7 @@ static VOID NvtCleanupAll(_In_ PNVT_DEVICE_CTX Ctx)
         Ctx->PollThread = NULL;
         Ctx->ThreadRunning = FALSE;
     }
-    if (Ctx->VhfHandle != NULL) {
-        VhfDelete(Ctx->VhfHandle, TRUE);
-        Ctx->VhfHandle = NULL;
-    }
+    NvtDrainReadQueue(Ctx, STATUS_CANCELLED);
     if (g_FbVa != NULL) {
         MmUnmapIoSpace(g_FbVa, g_FbLen);
         g_FbVa = NULL;
@@ -975,7 +1052,6 @@ static NTSTATUS NvtStartHardware(
     _In_opt_ PCM_RESOURCE_LIST ResourcesTranslated
 )
 {
-    VHF_CONFIG vhfConfig;
     HANDLE threadHandle = NULL;
     NTSTATUS status;
 
@@ -1034,35 +1110,7 @@ static NTSTATUS NvtStartHardware(
     NvtFbBeacon(1UL, 0x0088FFUL); /* BLUE: all 6 MMIO mapped */
 
     NvtHwSpi3Setup(Ctx);
-
-    VHF_CONFIG_INIT(
-        &vhfConfig,
-        Ctx->Self,
-        (USHORT)sizeof(g_NvtHidReportDesc),
-        g_NvtHidReportDesc
-    );
-    vhfConfig.VendorID = NVT_VENDOR_ID;
-    vhfConfig.ProductID = NVT_PRODUCT_ID;
-    vhfConfig.VersionNumber = NVT_VERSION_NUMBER;
-    vhfConfig.VhfClientContext = Ctx;
-    vhfConfig.EvtVhfAsyncOperationGetFeature = NvtVhfGetFeature;
-
-    status = VhfCreate(&vhfConfig, &Ctx->VhfHandle);
-    NvtLogHex("WIN_NVT: VhfCreate st=0x", (ULONG)status, 8);
-    if (!NT_SUCCESS(status)) {
-        NvtFbBeacon(2UL, 0xFF00FFUL); /* MAGENTA: VhfCreate failed */
-        NvtCleanupAll(Ctx);
-        return status;
-    }
-
-    status = VhfStart(Ctx->VhfHandle);
-    NvtLogHex("WIN_NVT: VhfStart st=0x", (ULONG)status, 8);
-    if (!NT_SUCCESS(status)) {
-        NvtFbBeacon(2UL, 0xFF8800UL); /* ORANGE: VhfStart failed */
-        NvtCleanupAll(Ctx);
-        return status;
-    }
-    NvtFbBeacon(2UL, 0xFFFF00UL); /* YELLOW: VHF started OK */
+    NvtFbBeacon(2UL, 0xFFFF00UL); /* YELLOW: direct HID minidriver ready */
 
     KeClearEvent(&Ctx->StopEvent);
     status = PsCreateSystemThread(
@@ -1098,33 +1146,189 @@ static NTSTATUS NvtStartHardware(
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NvtDispatchPassThrough(
+NTSTATUS NvtHidCreateClose(
     _In_ PDEVICE_OBJECT DeviceObject,
     _Inout_ PIRP Irp
 )
 {
-    PNVT_DEVICE_CTX ctx = (PNVT_DEVICE_CTX)DeviceObject->DeviceExtension;
-    IoSkipCurrentIrpStackLocation(Irp);
-    return IoCallDriver(ctx->Lower, Irp);
+    UNREFERENCED_PARAMETER(DeviceObject);
+    Irp->IoStatus.Information = 0;
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
 }
 
-NTSTATUS NvtDispatchPower(
+NTSTATUS NvtHidInternalIoctl(
     _In_ PDEVICE_OBJECT DeviceObject,
     _Inout_ PIRP Irp
 )
 {
-    PNVT_DEVICE_CTX ctx = (PNVT_DEVICE_CTX)DeviceObject->DeviceExtension;
+    PNVT_DEVICE_CTX ctx = NvtCtx(DeviceObject);
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+    ULONG outLen = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    ULONG info = 0;
+
+    switch (code) {
+    case IOCTL_HID_GET_DEVICE_DESCRIPTOR:
+        if (Irp->UserBuffer == NULL || outLen < sizeof(g_NvtHidDescriptor)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(Irp->UserBuffer, &g_NvtHidDescriptor, sizeof(g_NvtHidDescriptor));
+            info = sizeof(g_NvtHidDescriptor);
+            status = STATUS_SUCCESS;
+        }
+        break;
+
+    case IOCTL_HID_GET_REPORT_DESCRIPTOR:
+        if (Irp->UserBuffer == NULL || outLen < sizeof(g_NvtHidReportDesc)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(Irp->UserBuffer, g_NvtHidReportDesc, sizeof(g_NvtHidReportDesc));
+            info = sizeof(g_NvtHidReportDesc);
+            status = STATUS_SUCCESS;
+        }
+        break;
+
+    case IOCTL_HID_GET_DEVICE_ATTRIBUTES:
+        if (Irp->UserBuffer == NULL || outLen < sizeof(HID_DEVICE_ATTRIBUTES)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            PHID_DEVICE_ATTRIBUTES attr = (PHID_DEVICE_ATTRIBUTES)Irp->UserBuffer;
+            RtlZeroMemory(attr, sizeof(*attr));
+            attr->Size = sizeof(*attr);
+            attr->VendorID = NVT_VENDOR_ID;
+            attr->ProductID = NVT_PRODUCT_ID;
+            attr->VersionNumber = NVT_VERSION_NUMBER;
+            info = sizeof(*attr);
+            status = STATUS_SUCCESS;
+        }
+        break;
+
+    case IOCTL_HID_GET_STRING:
+    {
+        ULONG strId = (ULONG)((ULONG_PTR)stack->Parameters.DeviceIoControl.Type3InputBuffer & 0xFFFFUL);
+        PCWSTR src = NULL;
+        ULONG bytes = 0;
+        if (strId == HID_STRING_ID_IMANUFACTURER) {
+            src = L"RMX2001";
+            bytes = sizeof(L"RMX2001");
+        } else if (strId == HID_STRING_ID_IPRODUCT) {
+            src = L"NT36672C Touch Screen";
+            bytes = sizeof(L"NT36672C Touch Screen");
+        } else if (strId == HID_STRING_ID_ISERIALNUMBER) {
+            src = L"0001";
+            bytes = sizeof(L"0001");
+        }
+        if (src == NULL) {
+            status = STATUS_NOT_SUPPORTED;
+        } else if (Irp->UserBuffer == NULL || outLen < bytes) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(Irp->UserBuffer, src, bytes);
+            info = bytes;
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+
+    case IOCTL_HID_GET_FEATURE:
+    {
+        PHID_XFER_PACKET pkt = (PHID_XFER_PACKET)Irp->UserBuffer;
+        if (pkt != NULL && pkt->reportId == NVT_REPORT_ID_MAXCNT &&
+            pkt->reportBuffer != NULL && pkt->reportBufferLen >= 2UL) {
+            pkt->reportBuffer[0] = NVT_REPORT_ID_MAXCNT;
+            pkt->reportBuffer[1] = (UCHAR)NVT_MAX_FINGERS;
+            info = 2UL;
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+        }
+        break;
+    }
+
+    case IOCTL_HID_READ_REPORT:
+    {
+        KIRQL oldIrql;
+        BOOLEAN havePending = FALSE;
+        NVT_HID_TOUCH_REPORT pending;
+
+        if (Irp->UserBuffer == NULL || outLen < sizeof(NVT_HID_TOUCH_REPORT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        RtlZeroMemory(&pending, sizeof(pending));
+        KeAcquireSpinLock(&ctx->ReadQueueLock, &oldIrql);
+        if (ctx->HasPendingReport) {
+            pending = ctx->PendingReport;
+            ctx->HasPendingReport = FALSE;
+            havePending = TRUE;
+        } else {
+            InitializeListHead(&Irp->Tail.Overlay.ListEntry);
+            IoMarkIrpPending(Irp);
+            IoSetCancelRoutine(Irp, NvtCancelReadIrp);
+            if (Irp->Cancel && IoSetCancelRoutine(Irp, NULL) != NULL) {
+                KeReleaseSpinLock(&ctx->ReadQueueLock, oldIrql);
+                Irp->IoStatus.Information = 0;
+                Irp->IoStatus.Status = STATUS_CANCELLED;
+                IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                return STATUS_CANCELLED;
+            }
+            InsertTailList(&ctx->ReadQueue, &Irp->Tail.Overlay.ListEntry);
+            KeReleaseSpinLock(&ctx->ReadQueueLock, oldIrql);
+            return STATUS_PENDING;
+        }
+        KeReleaseSpinLock(&ctx->ReadQueueLock, oldIrql);
+
+        if (havePending) {
+            RtlCopyMemory(Irp->UserBuffer, &pending, sizeof(pending));
+            info = sizeof(pending);
+            status = STATUS_SUCCESS;
+            if (ctx->HidReportsSent < 3UL) {
+                ctx->HidReportsSent++;
+                NvtLogHex("WIN_NVT: hid rep#", ctx->HidReportsSent, 2);
+            }
+        }
+        break;
+    }
+
+    default:
+        status = STATUS_NOT_SUPPORTED;
+        break;
+    }
+
+    Irp->IoStatus.Information = info;
+    Irp->IoStatus.Status = status;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
+}
+
+NTSTATUS NvtHidSystemControl(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Inout_ PIRP Irp
+)
+{
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(NvtLower(DeviceObject), Irp);
+}
+
+NTSTATUS NvtHidPower(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Inout_ PIRP Irp
+)
+{
     PoStartNextPowerIrp(Irp);
     IoSkipCurrentIrpStackLocation(Irp);
-    return PoCallDriver(ctx->Lower, Irp);
+    return PoCallDriver(NvtLower(DeviceObject), Irp);
 }
 
-NTSTATUS NvtDispatchPnp(
+NTSTATUS NvtHidPnp(
     _In_ PDEVICE_OBJECT DeviceObject,
     _Inout_ PIRP Irp
 )
 {
-    PNVT_DEVICE_CTX ctx = (PNVT_DEVICE_CTX)DeviceObject->DeviceExtension;
+    PNVT_DEVICE_CTX ctx = NvtCtx(DeviceObject);
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS status;
 
@@ -1153,19 +1357,11 @@ NTSTATUS NvtDispatchPnp(
 
     case IRP_MN_STOP_DEVICE:
     case IRP_MN_SURPRISE_REMOVAL:
-        NvtCleanupAll(ctx);
-        Irp->IoStatus.Status = STATUS_SUCCESS;
-        IoSkipCurrentIrpStackLocation(Irp);
-        return IoCallDriver(ctx->Lower, Irp);
-
     case IRP_MN_REMOVE_DEVICE:
         NvtCleanupAll(ctx);
         Irp->IoStatus.Status = STATUS_SUCCESS;
         IoSkipCurrentIrpStackLocation(Irp);
-        status = IoCallDriver(ctx->Lower, Irp);
-        IoDetachDevice(ctx->Lower);
-        IoDeleteDevice(DeviceObject);
-        return status;
+        return IoCallDriver(ctx->Lower, Irp);
 
     default:
         IoSkipCurrentIrpStackLocation(Irp);
@@ -1173,50 +1369,29 @@ NTSTATUS NvtDispatchPnp(
     }
 }
 
-NTSTATUS NvtTouchAddDevice(
+NTSTATUS NvtHidAddDevice(
     _In_ PDRIVER_OBJECT DriverObject,
-    _In_ PDEVICE_OBJECT PhysicalDeviceObject
+    _In_ PDEVICE_OBJECT FunctionalDeviceObject
 )
 {
-    PDEVICE_OBJECT fdo = NULL;
-    PNVT_DEVICE_CTX ctx;
-    NTSTATUS status;
+    PNVT_DEVICE_CTX ctx = NvtCtx(FunctionalDeviceObject);
+    UNREFERENCED_PARAMETER(DriverObject);
 
-    NvtLog("WIN_NVT: AddDevice ENTER\r\n");
-    status = IoCreateDevice(
-        DriverObject,
-        sizeof(NVT_DEVICE_CTX),
-        NULL,
-        FILE_DEVICE_UNKNOWN,
-        FILE_DEVICE_SECURE_OPEN,
-        FALSE,
-        &fdo
-    );
-    if (!NT_SUCCESS(status)) {
-        NvtLogHex("WIN_NVT: IoCreateDevice st=0x", (ULONG)status, 8);
-        return status;
-    }
-
-    ctx = (PNVT_DEVICE_CTX)fdo->DeviceExtension;
+    NvtLog("WIN_NVT: HidAddDevice ENTER\r\n");
     RtlZeroMemory(ctx, sizeof(*ctx));
-    ctx->Self = fdo;
-    ctx->Pdo = PhysicalDeviceObject;
+    ctx->Fdo = FunctionalDeviceObject;
+    ctx->Lower = NvtLower(FunctionalDeviceObject);
     KeInitializeSpinLock(&ctx->SpiLock);
+    KeInitializeSpinLock(&ctx->ReadQueueLock);
+    InitializeListHead(&ctx->ReadQueue);
     KeInitializeEvent(&ctx->StopEvent, NotificationEvent, FALSE);
 
-    ctx->Lower = IoAttachDeviceToDeviceStack(fdo, PhysicalDeviceObject);
-    if (ctx->Lower == NULL) {
-        IoDeleteDevice(fdo);
-        return STATUS_NO_SUCH_DEVICE;
-    }
-
-    fdo->Flags |= (ctx->Lower->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE));
-    fdo->Flags &= ~DO_DEVICE_INITIALIZING;
-    NvtLog("WIN_NVT: AddDevice OK\r\n");
+    FunctionalDeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
+    NvtLog("WIN_NVT: HidAddDevice OK\r\n");
     return STATUS_SUCCESS;
 }
 
-VOID NvtTouchUnload(_In_ PDRIVER_OBJECT DriverObject)
+VOID NvtHidUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
     NvtLog("WIN_NVT: Unload\r\n");
@@ -1227,18 +1402,32 @@ NTSTATUS DriverEntry(
     _In_ PUNICODE_STRING RegistryPath
 )
 {
-    UNREFERENCED_PARAMETER(RegistryPath);
-    NvtLog("WIN_NVT: WDM DriverEntry v2.0 ENTER\r\n");
+    HID_MINIDRIVER_REGISTRATION hidReg;
+    NTSTATUS status;
+
+    NvtLog("WIN_NVT: HID Minidriver v3.0 ENTER\r\n");
     NvtFbBeacon(0UL, 0x00FF00UL); /* GREEN: DriverEntry entered */
 
-    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) {
-        DriverObject->MajorFunction[i] = NvtDispatchPassThrough;
-    }
-    DriverObject->MajorFunction[IRP_MJ_PNP] = NvtDispatchPnp;
-    DriverObject->MajorFunction[IRP_MJ_POWER] = NvtDispatchPower;
-    DriverObject->DriverExtension->AddDevice = NvtTouchAddDevice;
-    DriverObject->DriverUnload = NvtTouchUnload;
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = NvtHidCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = NvtHidCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = NvtHidInternalIoctl;
+    DriverObject->MajorFunction[IRP_MJ_PNP] = NvtHidPnp;
+    DriverObject->MajorFunction[IRP_MJ_POWER] = NvtHidPower;
+    DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = NvtHidSystemControl;
+    DriverObject->DriverExtension->AddDevice = NvtHidAddDevice;
+    DriverObject->DriverUnload = NvtHidUnload;
 
-    NvtLog("WIN_NVT: WDM DriverEntry v2.0 OK\r\n");
-    return STATUS_SUCCESS;
+    RtlZeroMemory(&hidReg, sizeof(hidReg));
+    hidReg.Revision = HID_REVISION;
+    hidReg.DriverObject = DriverObject;
+    hidReg.RegistryPath = RegistryPath;
+    hidReg.DeviceExtensionSize = sizeof(NVT_DEVICE_CTX);
+    hidReg.DevicesArePolled = FALSE;
+
+    status = HidRegisterMinidriver(&hidReg);
+    NvtLogHex("WIN_NVT: HidRegisterMinidriver st=0x", (ULONG)status, 8);
+    if (!NT_SUCCESS(status)) {
+        NvtFbBeacon(0UL, 0xFF0000UL);
+    }
+    return status;
 }
