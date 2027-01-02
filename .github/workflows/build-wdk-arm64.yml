@@ -45,7 +45,7 @@ jobs:
           if exist "%KM_LIBS%\BufferOverflowK.lib" set "EXTRA_LIBS=%EXTRA_LIBS% BufferOverflowK.lib"
           if exist "%KM_LIBS%\libcntpr.lib" set "EXTRA_LIBS=%EXTRA_LIBS% libcntpr.lib"
           if exist "%KM_LIBS%\arm64rt.lib" set "EXTRA_LIBS=%EXTRA_LIBS% arm64rt.lib"
-          link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB /MACHINE:ARM64 /guard:cf ^
+          link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:NvtRawEntry /NODEFAULTLIB /MACHINE:ARM64 /guard:cf ^
             /INTEGRITYCHECK ^
             /LIBPATH:"%KM_LIBS%" ^
             /LIBPATH:"%KDF_LIBS%" ^

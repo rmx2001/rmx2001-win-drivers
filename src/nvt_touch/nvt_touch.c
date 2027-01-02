@@ -936,6 +936,31 @@ static VOID NvtCleanupAll(_In_ PNVT_DEVICE_CTX Ctx)
     NvtUnmapRegion(&Ctx->IoCfgLt);
 }
 
+extern NTSTATUS FxDriverEntry(
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ PUNICODE_STRING RegistryPath
+);
+
+__declspec(safebuffers)
+NTSTATUS NvtRawEntry(
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ PUNICODE_STRING RegistryPath
+)
+{
+    NTSTATUS status;
+    NvtLog("WIN_NVT: NvtRawEntry ENTER\r\n");
+    NvtFbBeacon(0UL, 0x00FF00UL); /* GREEN: entered image */
+    if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {
+        NvtLogHex("WIN_NVT: RegPathLen=", RegistryPath->Length, 4);
+    }
+    status = FxDriverEntry(DriverObject, RegistryPath);
+    NvtLogHex("WIN_NVT: FxDriverEntry st=0x", (ULONG)status, 8);
+    if (!NT_SUCCESS(status)) {
+        NvtFbBeacon(1UL, 0xFF0000UL); /* RED: FxDriverEntry failed */
+    }
+    return status;
+}
+
 NTSTATUS DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
     _In_ PUNICODE_STRING RegistryPath
@@ -943,6 +968,7 @@ NTSTATUS DriverEntry(
 {
     WDF_DRIVER_CONFIG config;
     NTSTATUS status;
+    NvtLog("WIN_NVT: DriverEntry ENTER\r\n");
     WDF_DRIVER_CONFIG_INIT(&config, NvtTouchDeviceAdd);
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
     NvtLogHex("WIN_NVT: DriverEntry st=0x", (ULONG)status, 8);

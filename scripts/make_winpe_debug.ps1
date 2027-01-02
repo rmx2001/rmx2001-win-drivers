@@ -105,6 +105,7 @@ echo.
 echo --- REG: nvt_touch ---
 reg query "HKLM\SYSTEM\CurrentControlSet\Services\nvt_touch" /v Start 2>&1
 reg query "HKLM\SYSTEM\CurrentControlSet\Services\nvt_touch" /v ImagePath 2>&1
+reg query "HKLM\SYSTEM\CurrentControlSet\Services\nvt_touch\Parameters\Wdf" 2>&1
 reg query "HKLM\SYSTEM\CurrentControlSet\Services\vhf" /v Start 2>&1
 echo.
 echo --- X:\nvt_touch.log ---
