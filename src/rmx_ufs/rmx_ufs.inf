@@ -1,0 +1,35 @@
+;
+; RMX2001 (MT6785T) UFS host controller: binds the inbox storufs.sys.
+; Windows exposes _CLS as ACPI\CLS_0001&SUBCLS_0009&PI_01, which storufs.inf
+; does not list (it lists ACPI\CC_010901), so match our _HID here.
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %ManufacturerName%
+CatalogFile = rmx_ufs.cat
+DriverVer   = 01/02/2027,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = RmxUfs, ACPI\RMXU0001
+
+[RmxUfs]
+Include = storufs.inf
+Needs   = UfsInstall
+
+[RmxUfs.HW]
+Include = storufs.inf
+Needs   = UfsInstall.HW
+
+[RmxUfs.Services]
+Include = storufs.inf
+Needs   = UfsInstall.Services
+
+[Strings]
+ManufacturerName = "RMX2001 Community"
+DeviceDesc       = "MediaTek MT6785 UFS Host Controller (RMX2001)"

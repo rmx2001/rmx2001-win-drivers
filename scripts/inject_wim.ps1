@@ -87,7 +87,7 @@ foreach ($idx in $indices) {
     try {
         # Remove older nvt_touch oem*.inf copies so only the newest package exists
         $oldOems = Get-ChildItem -Path (Join-Path $Mount "Windows\INF") -Filter "oem*.inf" -ErrorAction SilentlyContinue |
-            Where-Object { (Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue) -match 'NVT36672' }
+            Where-Object { (Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue) -match 'NVT36672|RMXU0001' }
         foreach ($old in $oldOems) {
             Write-Host "Removing previous driver $($old.Name)..."
             dism /Image:$Mount /Remove-Driver /Driver:$($old.Name) | Out-Null

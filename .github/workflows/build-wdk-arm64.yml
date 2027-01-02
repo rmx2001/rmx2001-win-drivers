@@ -97,6 +97,15 @@ jobs:
           & $signtool sign /v /fd SHA256 /f "$pfxPath" /p "rmx2001test" (Join-Path $drv "nvt_touch.cat")
           if ($LASTEXITCODE -ne 0) { throw "Signing nvt_touch.cat failed" }
 
+          # INF-only package that binds the inbox storufs.sys to ACPI\RMXU0001
+          $ufs = New-Item -ItemType Directory -Force "out\arm64\rmx_ufs"
+          Copy-Item src\rmx_ufs\rmx_ufs.inf $ufs
+          if ($infverif) { & $infverif /v /w (Join-Path $ufs "rmx_ufs.inf"); Write-Host "InfVerif rmx_ufs exit: $LASTEXITCODE" }
+          & $inf2cat /driver:"$ufs" /os:10_VB_ARM64 /verbose
+          if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed for rmx_ufs" }
+          & $signtool sign /v /fd SHA256 /f "$pfxPath" /p "rmx2001test" (Join-Path $ufs "rmx_ufs.cat")
+          if ($LASTEXITCODE -ne 0) { throw "Signing rmx_ufs.cat failed" }
+
           Get-ChildItem "$drv" | Select-Object Name, Length | Format-Table -AutoSize
 
       - name: Upload ARM64 driver artifact
